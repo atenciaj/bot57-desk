@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BOT DESK · BOT55 + BOT56 + BOT57</title>
+<link rel="stylesheet" href="/styles.css?v=20261207c">
+<script src="/lightweight-charts.standalone.production.js"></script>
+</head><body>
+<div class="head">
+  <div class="brand"><div class="logo">BD</div><div><b>BOT DESK</b><small>BOT55 · BOT56 · BOT57</small></div></div>
+  <div class="symbolbox"><span id="symName">BTCUSDT</span><span id="symPrice">—</span><span id="symChg">—</span></div>
+  <div class="tfbar" id="tfbar">
+    <button class="tf" data-tf="1m">1m</button><button class="tf" data-tf="5m">5m</button><button class="tf on" data-tf="15m">15m</button>
+    <button class="tf" data-tf="1h">1h</button><button class="tf" data-tf="4h">4h</button>
+  </div>
+  <div class="vnav">
+    <button class="vbtn on" data-view="chart">Gráfico</button>
+    <button class="vbtn" data-view="pnl">Rendimiento</button>
+    <button class="vbtn" data-view="alerts">Alertas</button>
+  </div>
+  <div class="spacer"></div>
+  <button class="bell" id="bellBtn" title="Alertas"><span id="unread" hidden>0</span>◉</button>
+  <div class="conn"><i id="connDot"></i><span id="connTxt">conectando</span></div>
+  <div class="ro">TESTNET</div>
+  <div class="clock" id="clock">—</div>
+</div>
+<div class="shell">
+  <aside class="watch">
+    <div class="phead">Watchlist <span id="watchCount">—</span></div>
+    <div class="wlist" id="watchlist"></div>
+    <div class="wnote">Click para cargar el gráfico. Datos públicos de Binance.</div>
+  </aside>
+  <main class="center">
+    <div id="chartView" class="viewwrap">
+      <div class="chartbar">
+        <div id="chartTitle">BTCUSDT · 15m</div>
+        <div class="legend" id="legend">—</div>
+        <div class="zoombox">
+          <button class="zbtn" id="zoomOut" title="Alejar el gráfico">−</button>
+          <button class="zbtn" id="zoomIn" title="Acercar el gráfico">+</button>
+          <button class="zbtn" id="zoomFit" title="Ajustar todas las velas">Ajustar</button>
+        </div>
+        <div class="chartnote">BOT55 · BOT56 · BOT57 · señales y pools · rueda = zoom · Lupa 2× · L/S = entrada</div>
+      </div>
+      <div class="toolsbar">
+        <span class="tlabel">GRÁFICOS</span>
+        <button class="tbtn layoutbtn on" data-layout="1">1</button>
+        <button class="tbtn layoutbtn" data-layout="2">2</button>
+        <button class="tbtn layoutbtn" data-layout="4">4</button>
+        <span class="tsep"></span>
+        <span class="tlabel">PLANTILLA</span>
+        <select id="tplSel"><option value="">Plantilla…</option></select>
+        <button class="tbtn" id="tplSave">Guardar</button>
+        <span class="tsep"></span>
+        <button class="tbtn drawbtn on" data-tool="cursor">Cursor</button>
+        <button class="tbtn drawbtn" data-tool="hline">Nivel</button>
+        <button class="tbtn drawbtn" data-tool="trend">Tendencia</button>
+        <button class="tbtn" id="drawClear">Borrar</button>
+        <span class="tsep"></span>
+        <button class="tbtn" id="magBtn" title="Lupa 2×: sigue el cursor y amplía la zona">Lupa</button>
+        <span class="tsep"></span>
+        <button class="tbtn on" id="indEma">EMA</button>
+        <button class="tbtn on" id="indDon">Donchian</button>
+        <span class="tsep"></span>
+        <span class="tlabel">LIQ</span>
+        <button class="tbtn on" id="liqToggle">Mapa</button>
+        <select id="liqTier">
+          <option value="all">All</option><option value="10">10x</option>
+          <option value="25">25x</option><option value="50">50x</option><option value="100">100x</option>
+        </select>
+        <button class="tbtn" id="liqUnit">#</button>
+        <span class="drawhint" id="drawHint">click en el gráfico</span>
+      </div>
+      <div id="chartGrid" class="g1">
+        <div id="chart"><canvas id="overlay"></canvas></div>
+      </div>
+      <div class="underbar"><div id="poolstrip">—</div><div id="chartNote">cargando…</div></div>
+    </div>
+    <div id="pnlView" class="viewwrap" hidden>
+      <div class="pagehead">
+        <div><div class="pkick">RENDIMIENTO</div><div class="ptitle">PnL por bot</div></div>
+        <div class="pfilter"><select id="pnlBot"><option value="bot56">BOT56</option><option value="bot55">BOT55</option><option value="bot57">BOT57</option></select>
+        <select id="pnlDays"><option value="30">30 días</option><option value="90" selected>90 días</option><option value="365">1 año</option></select></div>
+      </div>
+      <div class="pnlsum" id="pnlSummary"></div>
+      <div class="card pnlchartcard"><canvas id="pnlChart" height="250"></canvas></div>
+      <div class="card pnltradescard"><div class="tablewrap"><table class="btable" id="pnlTrades">
+        <thead><tr><th>hora</th><th>par</th><th>lado</th><th>entrada</th><th>salida</th><th>pnl</th><th>motivo</th></tr></thead><tbody></tbody></table></div></div>
+    </div>
+    <div id="alertsView" class="viewwrap" hidden>
+      <div class="pagehead"><div><div class="pkick">EVENTOS</div><div class="ptitle">Alertas locales</div></div>
+        <button class="ctl" id="markRead">Marcar leídas</button></div>
+      <div class="card alertpage" id="alertsPage">—</div>
+    </div>
+  </main>
+  <aside class="right">
+    <div class="card">
+      <div class="chead"><span class="dot" id="b55dot"></span><b>BOT55</b><span class="tag">TESTNET · 4H</span></div>
+      <div class="kv"><span>estado</span><b id="b55state">—</b></div>
+      <div class="kv"><span>equity virtual</span><b id="b55eq">$500.00</b></div>
+      <div class="kv"><span>riesgo / op</span><b id="b55risk">—</b></div>
+      <div class="kv"><span>posiciones</span><b id="b55pos">0</b></div>
+      <div class="kv"><span>último scan</span><b id="b55scan">—</b></div>
+      <div class="sub" id="b55sig">—</div>
+      <div class="ctlrow">
+        <button class="ctl" id="b55_start" data-bot="bot55" data-action="start">Iniciar</button>
+        <button class="ctl" id="b55_stop" data-bot="bot55" data-action="stop">Parar</button>
+        <button class="ctl warn" id="b55_halt" data-bot="bot55" data-action="halt">HALT</button>
+        <button class="ctl danger" id="b55_flat" data-bot="bot55" data-action="flatten">Flatten</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="chead"><span class="dot" id="b56dot"></span><b>BOT56</b><span class="tag">TESTNET · 5M</span></div>
+      <div class="kv"><span>estado</span><b id="b56state">—</b></div>
+      <div class="kv"><span>equity testnet</span><b id="b56eq">$500.00</b></div>
+      <div class="kv"><span>pnl total</span><b id="b56pnl">$0.00</b></div>
+      <div class="kv"><span>acierto</span><b id="b56win">—</b></div>
+      <div class="kv"><span>posición</span><b id="b56pos">FLAT</b></div>
+      <div class="sub" id="b56sub">—</div>
+      <div class="ctlrow">
+        <button class="ctl" id="b56_start" data-bot="bot56" data-action="start">Iniciar</button>
+        <button class="ctl" id="b56_stop" data-bot="bot56" data-action="stop">Parar</button>
+        <button class="ctl warn" id="b56_halt" data-bot="bot56" data-action="halt">HALT</button>
+        <button class="ctl danger" id="b56_flat" data-bot="bot56" data-action="flatten">Flatten</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="chead"><span class="dot" id="b57dot"></span><b>BOT57</b><span class="tag">TESTNET · HEDGE · 5M</span></div>
+      <div class="kv"><span>estado</span><b id="b57state">—</b></div>
+      <div class="kv"><span>posición</span><b id="b57pos">—</b></div>
+      <div class="kv"><span>entrada</span><b id="b57entry">—</b></div>
+      <div class="kv"><span>stop / target</span><b id="b57levels">—</b></div>
+      <div class="kv"><span>parcial</span><b id="b57partial">—</b></div>
+      <div class="kv"><span>pnl abierto</span><b id="b57pnl">—</b></div>
+      <div class="sub" id="b57sub">—</div>
+    </div>
+    <div class="card plan">
+      <div class="chead"><b>Plan BOT56</b><span class="tag" id="planTag">—</span></div>
+      <div id="planBody" class="planbody empty">sin operación abierta</div>
+    </div>
+    <div class="card">
+      <div class="chead"><b>Liquidez</b><span class="tag">OI · 5M</span></div>
+      <div class="sub" id="liqmeta">cargando…</div>
+      <canvas id="liqProfile" height="94"></canvas>
+      <div id="pools" class="empty">cargando…</div>
+    </div>
+    <div class="card">
+      <div class="chead"><b>Señales recientes</b><span class="tag">55 + 56</span></div>
+      <div id="alerts" class="empty">sin señales</div>
+    </div>
+    <div class="card">
+      <div class="chead"><b>Cuenta testnet</b><span class="tag">COMPARTIDA</span></div>
+      <div class="kv"><span>saldo USDT</span><b id="acctbal">—</b></div>
+      <div class="kv"><span>posiciones</span><b id="acctpos">0</b></div>
+      <div class="sub">BOT55, BOT56 y BOT57 comparten la cuenta testnet; el equity de cada tarjeta es virtual. BOT57 opera en hedge.</div>
+    </div>
+    <div class="card">
+      <div class="chead"><b>Auditoría</b><span class="tag">LOCAL</span></div>
+      <div id="auditlog" class="empty">sin acciones</div>
+    </div>
+  </aside>
+</div>
+<div class="modal" id="modal" hidden>
+  <div class="mbox">
+    <div class="mkick">CONFIRMACIÓN</div>
+    <h2 id="mtitle">—</h2>
+    <p id="mdesc">—</p>
+    <label>Escribe <b>CONFIRMAR</b> para ejecutar</label>
+    <input id="mconfirm" autocomplete="off" spellcheck="false" placeholder="CONFIRMAR">
+    <div class="mact"><button class="ctl" id="mcancel">Cancelar</button><button class="ctl danger" id="mgo" disabled>Ejecutar</button></div>
+    <div id="merror" class="merror"></div>
+  </div>
+</div>
+<div id="toast" class="toast" hidden></div>
+<script src="/app.js?v=20261207c"></script>
+</body></html>

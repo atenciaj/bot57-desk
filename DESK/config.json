@@ -1,0 +1,6 @@
+{
+ "stale_sec": 300,
+ "daily_loss_pct": 2.0,
+ "max_dd_pct": 10.0,
+ "telegram": false
+}
