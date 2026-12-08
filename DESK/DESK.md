@@ -14,9 +14,24 @@ las claves viven solo en el servidor.
 - Consola:
 
 ```bash
-cd DESK
+cd C:\Users\joseg\HERMES\DESK
 python serve.py --port 8766
 ```
+
+## Paneles y pantalla completa
+
+- **Ocultar watchlist**: botón `‹` en la cabecera del panel o tecla `[`.
+  Queda una pestaña fina en el borde izquierdo para recuperarla.
+- **Ocultar panel derecho**: botón `›` en la barra `PANEL` o tecla `]`.
+  Pestaña en el borde derecho para recuperarlo.
+- El estado de ambos paneles se guarda en `localStorage` (`desk.panels`) y se
+  respeta al recargar.
+- **Maximizar el gráfico**: `⛶` en la barra del gráfico o tecla `F`. El gráfico
+  ocupa todo el ancho bajo la cabecera; se mantienen visibles la barra superior
+  (símbolo, temporalidad, vistas) y la barra de herramientas.
+- **Maximizar un panel secundario**: `⛶` en su cabecera, junto al selector de
+  par. En diseños 2 y 4 cada gráfico se maximiza por separado.
+- `Esc` devuelve todo a su sitio.
 
 ## Qué muestra
 

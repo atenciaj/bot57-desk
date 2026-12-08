@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>BOT DESK · BOT55 + BOT56 + BOT57</title>
-<link rel="stylesheet" href="/styles.css?v=20261207c">
+<link rel="stylesheet" href="/styles.css?v=20261208b">
 <script src="/lightweight-charts.standalone.production.js"></script>
 </head><body>
 <div class="head">
@@ -24,7 +24,7 @@
 </div>
 <div class="shell">
   <aside class="watch">
-    <div class="phead">Watchlist <span id="watchCount">—</span></div>
+    <div class="phead"><span>Watchlist <span id="watchCount">—</span></span><button class="hidebtn" id="watchHide" title="Ocultar watchlist ( [ )">‹</button></div>
     <div class="wlist" id="watchlist"></div>
     <div class="wnote">Click para cargar el gráfico. Datos públicos de Binance.</div>
   </aside>
@@ -37,6 +37,7 @@
           <button class="zbtn" id="zoomOut" title="Alejar el gráfico">−</button>
           <button class="zbtn" id="zoomIn" title="Acercar el gráfico">+</button>
           <button class="zbtn" id="zoomFit" title="Ajustar todas las velas">Ajustar</button>
+          <button class="zbtn" id="maxBtn" title="Maximizar el gráfico ( F )">⛶</button>
         </div>
         <div class="chartnote">BOT55 · BOT56 · BOT57 · señales y pools · rueda = zoom · Lupa 2× · L/S = entrada</div>
       </div>
@@ -92,6 +93,7 @@
     </div>
   </main>
   <aside class="right">
+    <div class="rbar"><span>PANEL</span><button class="hidebtn" id="rightHide" title="Ocultar panel ( ] )">›</button></div>
     <div class="card">
       <div class="chead"><span class="dot" id="b55dot"></span><b>BOT55</b><span class="tag">TESTNET · 4H</span></div>
       <div class="kv"><span>estado</span><b id="b55state">—</b></div>
@@ -158,6 +160,8 @@
     </div>
   </aside>
 </div>
+<button class="edgebtn left" id="watchShow" title="Mostrar watchlist ( [ )">›</button>
+<button class="edgebtn right" id="rightShow" title="Mostrar panel ( ] )">‹</button>
 <div class="modal" id="modal" hidden>
   <div class="mbox">
     <div class="mkick">CONFIRMACIÓN</div>
@@ -170,5 +174,5 @@
   </div>
 </div>
 <div id="toast" class="toast" hidden></div>
-<script src="/app.js?v=20261207c"></script>
+<script src="/app.js?v=20261208b"></script>
 </body></html>

@@ -299,7 +299,7 @@ function setLayout(n, configs = null) {
 function createSecondary(cfg) {
   const el = document.createElement('div');
   el.className = 'secpane';
-  el.innerHTML = `<div class="sechead"><select class="secsym"></select><select class="sectf"></select><span class="spx">—</span></div><div class="secchart"></div>`;
+  el.innerHTML = `<div class="sechead"><select class="secsym"></select><select class="sectf"></select><span class="spx">—</span><button class="hidebtn maxbtn" title="Maximizar ( F )">⛶</button></div><div class="secchart"></div>`;
   $('chartGrid').appendChild(el);
   const symSel = el.querySelector('.secsym'), tfSel = el.querySelector('.sectf'), px = el.querySelector('.spx');
   const syms = ['BTCUSDT','ETHUSDT','BNBUSDT','XRPUSDT','SOLUSDT','TRXUSDT','ZECUSDT','HYPEUSDT','DOGEUSDT','XMRUSDT'];
@@ -324,6 +324,7 @@ function createSecondary(cfg) {
   const s = {el, chart:sc, chartEl, candle:cs, volume:vol, emaF:ef, emaS:es, symSel, tfSel, px,
              symbol:cfg.symbol, interval:cfg.interval};
   secondaries.push(s);
+  el.querySelector('.maxbtn').onclick = () => toggleMax(el);
   symSel.onchange = () => { s.symbol = symSel.value; s.chart.applyOptions({watermark:{visible:true,text:base(s.symbol)}}); saveWorkspace(); loadSecondary(s, true); };
   tfSel.onchange = () => { s.interval = tfSel.value; saveWorkspace(); loadSecondary(s, true); };
   const ro = new ResizeObserver(() => { s.chart.applyOptions({width: chartEl.clientWidth, height: chartEl.clientHeight}); });
@@ -1260,6 +1261,61 @@ $('liqUnit').onclick = () => {
 $('tplSel').onchange = e => { if (e.target.value) applyTemplate(e.target.value); };
 $('tplSave').onclick = saveCurrentTemplate;
 document.querySelectorAll('.layoutbtn').forEach(b => b.onclick = () => setLayout(b.dataset.layout));
+
+/* ---------------- paneles laterales plegables + maximizar gráficos ---------------- */
+const PANEL_KEY = 'desk.panels';
+let panels = {watch: true, right: true};
+try { panels = Object.assign(panels, JSON.parse(localStorage.getItem(PANEL_KEY) || '{}')); } catch (e) {}
+
+function applyPanels() {
+  const shell = document.querySelector('.shell');
+  shell.classList.toggle('hide-watch', !panels.watch);
+  shell.classList.toggle('hide-right', !panels.right);
+  $('watchShow').classList.toggle('show', !panels.watch);
+  $('rightShow').classList.toggle('show', !panels.right);
+  try { localStorage.setItem(PANEL_KEY, JSON.stringify(panels)); } catch (e) {}
+  resize(); drawLiqProfile(); if (view === 'pnl') drawPnl();
+  requestAnimationFrame(() => { resize(); drawLiqProfile(); });
+}
+function toggleWatch() { panels.watch = !panels.watch; applyPanels(); }
+function toggleRight() { panels.right = !panels.right; applyPanels(); }
+
+function toggleMax(el) {
+  if (!el) return;
+  const on = el.classList.toggle('maxed');
+  const btn = el.id === 'chartView' ? $('maxBtn') : el.querySelector('.maxbtn');
+  if (btn) btn.classList.toggle('on', on);
+  resize(); drawLiqProfile(); if (view === 'pnl') drawPnl();
+  requestAnimationFrame(() => { resize(); drawLiqProfile(); });
+}
+function unmaxAll() {
+  document.querySelectorAll('.maxed').forEach(el => {
+    el.classList.remove('maxed');
+    const btn = el.id === 'chartView' ? $('maxBtn') : el.querySelector('.maxbtn');
+    if (btn) btn.classList.remove('on');
+  });
+  resize();
+  requestAnimationFrame(resize);
+}
+
+$('watchHide').onclick = toggleWatch;
+$('watchShow').onclick = toggleWatch;
+$('rightHide').onclick = toggleRight;
+$('rightShow').onclick = toggleRight;
+$('maxBtn').onclick = () => toggleMax($('chartView'));
+applyPanels();
+
+document.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const tag = (e.target && e.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  if (e.key === '[') { e.preventDefault(); toggleWatch(); }
+  else if (e.key === ']') { e.preventDefault(); toggleRight(); }
+  else if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleMax($('chartView')); }
+  else if (e.key === 'Escape') { unmaxAll(); }
+});
+
+
 renderTemplates();
 syncTf();
 $('liqTier').value = liqTier;
