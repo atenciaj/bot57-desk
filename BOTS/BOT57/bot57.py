@@ -162,10 +162,14 @@ def pool_seen(fills: list[dict], side_name: str, z: dict, c: dict) -> bool:
     if mid is None or mid <= 0:
         return False
     tol = float(c.get("pool_dedup_pct", 0.25)) / 100.0
+    ttl = float(c.get("pool_dedup_hours", 24)) * 3600.0
+    now = time.time()
     for f in fills or []:
         if f.get("side") != side_name:
             continue
         try:
+            if now - float(f.get("ts", 0)) >= ttl:   # caducado: no bloquea
+                continue
             if abs(float(f["mid"]) - mid) / mid <= tol:
                 return True
         except Exception:
@@ -715,6 +719,9 @@ def selftest(c: dict) -> int:
     ok = ok and pool_seen(fills, "LONG", z, c)
     ok = ok and not pool_seen(fills, "SHORT", z, c)
     ok = ok and not pool_seen(fills, "LONG", {"from": 90.0, "to": 90.6}, c)
+    # Un fill más viejo que la ventana ya no bloquea el pool.
+    viejo = [{"side": "LONG", "mid": 99.3, "ts": time.time() - 25 * 3600}]
+    ok = ok and not pool_seen(viejo, "LONG", z, c)
 
     print("selftest", "ok" if ok else "FAIL")
     return 0 if ok else 1
