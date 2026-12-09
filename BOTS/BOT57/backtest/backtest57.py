@@ -50,12 +50,12 @@ def expand_months(spec: list[str]) -> list[str]:
     return out
 
 
-def load(months: list[str]) -> dict:
-    kl_files = sorted(glob.glob(str(ROOT / "data" / "klines" / "*.csv")))
+def load(months: list[str], interval: str = "5m") -> dict:
+    kl_files = sorted(glob.glob(str(ROOT / "data" / "klines" / f"*-{interval}-*.csv")))
     me_files = sorted(glob.glob(str(ROOT / "data" / "metrics" / "*.csv")))
     ts, o, h, l, c, vol, tb = [], [], [], [], [], [], []
     for f in kl_files:
-        mon = Path(f).stem.split("-5m-")[1]
+        mon = Path(f).stem.split(f"-{interval}-")[1]
         if mon not in months:
             continue
         with open(f, encoding="utf-8") as fh:
@@ -89,8 +89,11 @@ def load(months: list[str]) -> dict:
         "vol": np.array(vol)[order], "taker_buy": np.array(tb)[order],
     }
     o = np.argsort(np.array(oi_ts))
-    oi = dict(zip(np.array(oi_ts, dtype=np.int64)[o].tolist(), np.array(oi_val)[o].tolist()))
-    d["oi"] = np.array([oi.get(int(t), np.nan) for t in d["ts"]])
+    ots = np.array(oi_ts, dtype=np.int64)[o]
+    ovals = np.array(oi_val)[o]
+    # as-of: para cada vela, el último OI conocido con timestamp <= apertura de la vela
+    pos = np.searchsorted(ots, d["ts"], side="right") - 1
+    d["oi"] = np.where(pos >= 0, ovals[np.clip(pos, 0, len(ovals) - 1)], np.nan)
     # OI: arrastrar el último valor conocido (as-of) para no perder barras
     last = np.nan
     for i in range(len(d["oi"])):
@@ -169,6 +172,16 @@ class Mapa:
         return self.d["close"][i] * STEP ** GRID
 
 
+def zonas_tier(series: dict, side: str, prices, lev: int, min_score=5.0, min_len=2) -> list[dict]:
+    others = [(l, series[side][l].tolist()) for l in LEVS if l != lev]
+    zs = liqmap.zones(series[side][lev].tolist(), list(prices), min_score, min_len, others)
+    for z in zs:
+        z["weight"] = float(z.get("score", 0)) * max(1, int(z.get("buckets", 1)))
+        z["tier"] = lev
+    zs.sort(key=lambda z: z["weight"], reverse=True)
+    return zs
+
+
 def zonas(series: dict, side: str, prices, min_score=5.0, min_len=2) -> list[dict]:
     """Zonas del tier 100x con confluencia de los otros tiers; orden por peso."""
     others = [(lev, series[side][lev].tolist()) for lev in LEVS if lev != 100]
@@ -226,9 +239,10 @@ SLIP_STOP = 0.0005
 # ----------------------------------------------------------------- motor
 def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
         seed: int = 7, use_partial: bool = True, attrib: str = "color",
-        min_imb: float = 0.0, weight_imb: bool = False, verbose: bool = False) -> dict:
-    mp = Mapa(d, window=int(c.get("range_lookback", 96)) * 5, attrib=attrib,
-              min_imb=min_imb, weight_imb=weight_imb)
+        min_imb: float = 0.0, weight_imb: bool = False, cooldown_bars: int = 6,
+        half_life_h: float = 12.0, verbose: bool = False) -> dict:
+    mp = Mapa(d, window=int(c.get("range_lookback", 96)) * 5, half_life_h=half_life_h,
+              attrib=attrib, min_imb=min_imb, weight_imb=weight_imb)
     rnd = random.Random(seed)
     n = len(d["ts"])
     trades = []
@@ -254,7 +268,7 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
         for side, name in ((1, "LONG"), (-1, "SHORT")):
             if bias and bias != side:
                 continue
-            if cooldown[name] is not None and i - cooldown[name] < 6:
+            if cooldown[name] is not None and i - cooldown[name] < cooldown_bars:
                 continue
             if per_day.get(day, 0) >= int(c["max_trades_day"]):
                 continue
@@ -288,25 +302,27 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
                     risk = abs(lvl - st)
                     # objetivo: clúster del lado contrario, nearest con rr >= min_rr
                     opp = "short" if side == 1 else "long"
-                    tgt = None
-                    for zz in zonas(series, opp, prices):
-                        if zz.get("buckets", 0) < 2:
-                            continue
-                        zf, zt = float(zz["from"]), float(zz["to"])
-                        if side == 1:
-                            if zf <= lvl or (zt - lvl) / lvl > c["target_max_distance_pct"] / 100:
+                    tgt, mejor = None, None
+                    cands = []
+                    for lev in (100, 50, 25):
+                        for zz in zonas_tier(series, opp, prices, lev):
+                            if zz.get("buckets", 0) < 2:
                                 continue
-                            rr = (zt - lvl) / risk
-                            if rr >= c["min_rr"]:
-                                tgt = zt
-                                break
-                        else:
-                            if zt >= lvl or (lvl - zf) / lvl > c["target_max_distance_pct"] / 100:
-                                continue
-                            rr = (lvl - zf) / risk
-                            if rr >= c["min_rr"]:
-                                tgt = zf
-                                break
+                            zf, zt = float(zz["from"]), float(zz["to"])
+                            if side == 1:
+                                if zf <= lvl or (zt - lvl) / lvl > c["target_max_distance_pct"] / 100:
+                                    continue
+                                rr = (zt - lvl) / risk
+                                cands.append((zf - lvl, rr, zt))
+                            else:
+                                if zt >= lvl or (lvl - zf) / lvl > c["target_max_distance_pct"] / 100:
+                                    continue
+                                rr = (lvl - zf) / risk
+                                cands.append((lvl - zt, rr, zf))
+                    cands = [x for x in cands if x[1] >= c["min_rr"]]
+                    if cands:
+                        cands.sort(key=lambda x: x[0])
+                        tgt = cands[0][2]
                     if tgt is None:
                         continue
                     notional = min(c["equity"] * c["risk_per_trade_pct"] / 100 / (risk / lvl),
@@ -444,6 +460,7 @@ def main() -> int:
     ap.add_argument("--control", default="none", choices=["none", "random", "mirror"])
     ap.add_argument("--no-costs", action="store_true")
     ap.add_argument("--attrib", default="color", choices=["color", "taker"])
+    ap.add_argument("--tf", default="5m")
     ap.add_argument("--min-imb", type=float, default=0.0)
     ap.add_argument("--weight-imb", action="store_true")
     ap.add_argument("--config", default=str(BOT / "config.json"))
@@ -473,7 +490,7 @@ def main() -> int:
     c.setdefault("pool_dedup_pct", 0.25)
     c.setdefault("pool_dedup_hours", 24)
     args.months = expand_months(args.months)
-    d = load(args.months)
+    d = load(args.months, interval=args.tf)
     if not len(d["ts"]):
         print("sin datos")
         return 1

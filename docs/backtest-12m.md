@@ -126,6 +126,36 @@ Por profundidad del barrido (cuartiles, markout a 75 min): −1,00 · −2,26 ·
 tiende a volver, no a seguir. Es exactamente lo que decía la hipótesis original
 del bot, medida desde el otro lado.
 
+## Cuarta prueba: 4 horas sobre 6 años
+
+El nivel de liquidación no depende de la temporalidad (un 100× siempre está a
+±0,5 %), pero el movimiento que produce sí. Se repite todo con velas de 4 h y
+OI agregado: 13.676 velas, **2020-09 → 2026-11**.
+
+| Configuración (semivida 12 h) | n | acierto | R medio | t | PF | markout 20 h |
+|---|---:|---:|---:|---:|---:|---:|
+| aprox 0,4 % | 38 | 55 % | +0,011 | 0,05 | 1,02 | +90 pb |
+| **aprox 0,6 % (la del bot)** | **63** | **61,9 %** | **+0,155** | **0,95** | **1,33** | **+90 pb (t 2,34)** |
+| aprox 0,8 % | 67 | 60 % | +0,150 | 0,96 | 1,32 | +78 pb |
+| aprox 1,2 % | 73 | 59 % | +0,146 | 0,99 | 1,32 | +85 pb |
+| stop mínimo 0,7 % | 60 | 58 % | +0,081 | 0,53 | 1,17 | +101 pb |
+| R:R ≥ 2,5 | 62 | — | +0,218 | 1,32 | 1,50 | +96 pb |
+| semivida 48 h · aprox 0,6 % | 249 | 53 % | −0,073 | — | 0,88 | +27 pb |
+| semivida 48 h · aleatorio | 3.974 | 47 % | −0,167 | — | 0,75 | +16 pb |
+
+Lectura:
+
+- **El problema de escala desaparece**: el markout a 20 horas es de **+90 pb**
+  contra 14 pb de coste, seis veces el peaje. En 5 minutos era siete veces menor.
+- **El signo aguanta** al mover la aproximación (0,4-1,2 %), el stop y el R:R:
+  todas las variantes quedan planas o positivas.
+- **La semivida importa**: 12 h (la del bot) gana a 48 h y a 96 h. En 4 h el mapa
+  solo debe mirar el OI de las últimas horas; la liquidez de hace días ya no vale.
+- **Pero no está demostrado**: 63 operaciones, t = 0,95, y harían falta ~278 para
+  t = 2. El resultado positivo se concentra en 2023 (+12,3R de los +9,8 totales);
+  2021 y 2024 restan. Con 1 operación al mes en un solo par, validar esto pidiendo
+  más años es inviable: hay que ampliar a más símbolos.
+
 ## Qué queda demostrado
 
 | Hipótesis | Signo | Magnitud | ¿Paga 14 pb? |
