@@ -73,12 +73,40 @@ python testnet57.py --loop 15     # loop live / limpieza de límites
 python testnet57.py --reset-entries  # cancela límites, cierra posiciones y limpia estado
 ```
 
+## Salidas en el exchange (stop y objetivo)
+
+| Orden | Tipo | Disparo | Clave |
+|---|---|---|---|
+| Stop | `STOP_MARKET` | `MARK_PRICE` + `priceProtect` | `stop_working_type` |
+| Objetivo | `LIMIT` en reposo en el pool | precio alcanzado, fill maker | `tp_mode: "limit"` |
+| Objetivo (alternativa) | `TAKE_PROFIT_MARKET` | `CONTRACT_PRICE` (último negociado) | `tp_mode: "trigger"` |
+
+El stop va contra el precio de marca a propósito: evita que una mecha fina en el
+libro saque la posición. El objetivo va como orden límite en reposo en el nivel
+del pool: se llena a ese precio exacto, paga comisión maker (0,02 % frente a
+0,05 %) y no persigue el precio a mercado cuando salta el disparo. En hedge mode
+la reducción se hace por `positionSide`, no por `reduceOnly`.
+
+Con `tp_mode: "trigger"` el objetivo vuelve a ser condicional y se dispara con el
+último precio negociado (`CONTRACT_PRICE`), que es lo que conviene si se quiere
+capturar la mecha sin depender del fill de una límite. El bot convierte solo los
+TP condicionales que encuentre abiertos al arrancar con `tp_mode: "limit"`.
+
+Si el TP del exchange desaparece, el bucle lo repone; si no puede, cierra a
+mercado como red de seguridad.
+
+## Prueba de vida
+
+Cada pasada escribe `state/heartbeat57.json` con `ts`, `pid`, `loop` y el número
+de posiciones y límites. Si el `ts` se queda viejo con el proceso vivo, el bucle
+está atascado; si el proceso no existe, murió. El DESK ya lee ese archivo.
+
 ## Arranque con log
 
 El `.vbs` arranca oculto con `pythonw` y no deja rastro. Para tener log:
 
 ```powershell
-python -u testnet57.py --loop 15 >> state/testnet57.log 2>> state/testnet57.err.log
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\joseg\HERMES\BOTS\BOT57\start_testnet57.ps1"
 ```
 
 Escribe `state/testnet57.log` sin búfer y `state/testnet57.err.log`. El PID queda
@@ -140,7 +168,7 @@ cuenta: si la cuenta BOT57 no está en hedge, se niega a abrir.
 1. Crea una cuenta/subcuenta en <https://demo.binance.com> (Futures →
    Demo Trading) o en el portal histórico <https://testnet.binancefuture.com>.
 2. Genera una API key de futuros para ESA cuenta.
-3. Rellena `.env` (en `BOTS/BOT57/`) con
+3. Rellena `C:\Users\joseg\HERMES\BOTS\BOT57\.env` con
    `BINANCE_TESTNET_KEY_BOT57` y `BINANCE_TESTNET_SECRET_BOT57`.
    No las pegues en el chat. También se aceptan en `BOT/.env`, pero el archivo
    separado evita mezclar cuentas.

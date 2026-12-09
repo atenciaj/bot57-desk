@@ -40,6 +40,7 @@ def base() -> str:
     return os.environ.get("BINANCE_FUTURES_BASE_BOT57", TRADE).rstrip("/")
 STATE = ROOT / "state" / "live.json"
 PIDFILE = ROOT / "state" / "testnet57.pid"
+HEARTBEAT = ROOT / "state" / "heartbeat57.json"
 
 
 def load_env() -> None:
@@ -192,6 +193,62 @@ def algo_cancel(aid) -> None:
         pass
 
 
+def tp_cancel(p: dict) -> None:
+    """Cancela el objetivo, sea condicional o límite en reposo."""
+    if p.get("tp_order_id"):
+        try:
+            signed("DELETE", "/fapi/v1/order", {"symbol": p.get("symbol", "BTCUSDT"),
+                                                "orderId": p["tp_order_id"]})
+        except Exception:
+            pass
+    algo_cancel(p.get("tp_id"))
+
+
+def tp_alive(p: dict) -> bool:
+    if p.get("tp_order_id"):
+        try:
+            return order(p.get("symbol", "BTCUSDT"), p["tp_order_id"]).get("status") == "NEW"
+        except Exception:
+            return False
+    return algo_exists(p.get("tp_id"))
+
+
+def tp_place(name: str, p: dict, f: dict, qty: float, c: dict) -> dict:
+    """Objetivo en el pool: límite en reposo (maker) o condicional al último precio."""
+    side = "SELL" if name == "LONG" else "BUY"
+    # En hedge mode la posición se cierra por positionSide, no por reduceOnly:
+    # un BUY con positionSide=SHORT solo puede reducir ese corto.
+    if str(c.get("tp_mode", "limit")).lower() == "limit":
+        o = place({"symbol": p["symbol"], "side": side, "positionSide": name,
+                   "type": "LIMIT", "timeInForce": "GTC", "quantity": fq(float(qty), f),
+                   "price": fp(float(p["target"]), f), "newOrderRespType": "RESULT"})
+        p.pop("tp_id", None)
+        p["tp_order_id"] = o.get("orderId")
+        return o
+    params = {"symbol": p["symbol"], "side": side, "positionSide": name,
+              "type": "TAKE_PROFIT_MARKET", "quantity": fq(float(qty), f),
+              "triggerPrice": fp(float(p["target"]), f),
+              "workingType": str(c.get("tp_working_type", "CONTRACT_PRICE"))}
+    if c.get("price_protect", True):
+        params["priceProtect"] = "TRUE"
+    o = algo_place(params)
+    p.pop("tp_order_id", None)
+    p["tp_id"] = o.get("algoId")
+    return o
+
+
+def stop_place(name: str, p: dict, f: dict, qty: float, price: float, c: dict) -> dict:
+    params = {"symbol": p["symbol"], "side": "SELL" if name == "LONG" else "BUY",
+              "positionSide": name, "type": "STOP_MARKET", "quantity": fq(float(qty), f),
+              "triggerPrice": fp(float(price), f),
+              "workingType": str(c.get("stop_working_type", "MARK_PRICE"))}
+    if c.get("price_protect", True):
+        params["priceProtect"] = "TRUE"
+    o = algo_place(params)
+    p["stop_id"] = o.get("algoId")
+    return o
+
+
 def algo_exists(aid) -> bool:
     if not aid:
         return False
@@ -200,6 +257,16 @@ def algo_exists(aid) -> bool:
         return r.get("algoStatus") in ("NEW", "TRIGGERED") and int(r.get("triggerTime") or 0) == 0
     except Exception:
         return False
+
+
+def heartbeat(loop: bool = True, extra: dict | None = None) -> None:
+    """Prueba de vida del bucle: si el ts se queda viejo, el proceso murió."""
+    try:
+        HEARTBEAT.write_text(json.dumps({
+            "ts": int(time.time() * 1000), "pid": os.getpid(), "loop": loop,
+            **(extra or {})}, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def load_state() -> dict:
@@ -349,19 +416,13 @@ def _levels(sig: dict, entry: float) -> tuple[float, float]:
 
 
 def _protect(name: str, p: dict, pos: dict, f: dict, opened_ts: int | None = None) -> None:
+    c = bot57.cfg()
     entry = float(pos.get("entryPrice") or p.get("entry"))
     amt = abs(float(pos["positionAmt"]))
-    side = 1 if name == "LONG" else -1
     stop, target = _levels(p, entry)
-    close_side = "SELL" if side == 1 else "BUY"
-    so = algo_place({"symbol": p["symbol"], "side": close_side, "positionSide": name,
-                     "type": "STOP_MARKET", "triggerPrice": fp(stop, f),
-                     "quantity": fq(amt, f), "workingType": "MARK_PRICE"})
-    to = algo_place({"symbol": p["symbol"], "side": close_side, "positionSide": name,
-                     "type": "TAKE_PROFIT_MARKET", "triggerPrice": fp(target, f),
-                     "quantity": fq(amt, f), "workingType": "MARK_PRICE"})
+    stop_place(name, p, f, amt, stop, c)
+    tp_place(name, p, f, amt, c)
     p.update({"qty": amt, "entry": entry, "stop": stop, "target": target,
-              "stop_id": so.get("algoId"), "tp_id": to.get("algoId"),
               "partial": False, "opened_ts": int(opened_ts or time.time() * 1000)})
 
 
@@ -554,12 +615,7 @@ def manage() -> None:
         # Si el exchange perdió una condicional, se repone antes de seguir.
         if not algo_exists(p.get("stop_id")):
             try:
-                so = algo_place({"symbol": p["symbol"], "side": "SELL" if side == 1 else "BUY",
-                                 "positionSide": name, "type": "STOP_MARKET",
-                                 "triggerPrice": fp(float(p["stop"]), f),
-                                 "quantity": fq(abs(float(pos["positionAmt"])), f),
-                                 "workingType": "MARK_PRICE"})
-                p["stop_id"] = so.get("algoId")
+                stop_place(name, p, f, abs(float(pos["positionAmt"])), float(p["stop"]), c)
                 print(f"STOP repuesto {name} {p['stop_id']}")
             except Exception as exc:
                 print("stop perdido y no se pudo reponer:", exc)
@@ -570,27 +626,31 @@ def manage() -> None:
                 st["positions"].pop(name, None)
                 changed = True
                 continue
-        if not algo_exists(p.get("tp_id")):
+        if str(c.get("tp_mode", "limit")).lower() == "limit" and p.get("tp_id") and not p.get("tp_order_id"):
+            algo_cancel(p.get("tp_id"))      # migra el TP condicional a límite en reposo
+            p.pop("tp_id", None)
+            changed = True
+        if not tp_alive(p):
             try:
-                to = algo_place({"symbol": p["symbol"], "side": "SELL" if side == 1 else "BUY",
-                                 "positionSide": name, "type": "TAKE_PROFIT_MARKET",
-                                 "triggerPrice": fp(float(p["target"]), f),
-                                 "quantity": fq(abs(float(pos["positionAmt"])), f),
-                                 "workingType": "MARK_PRICE"})
-                p["tp_id"] = to.get("algoId")
-                print(f"TP repuesto {name} {p['tp_id']}")
+                tp_place(name, p, f, abs(float(pos["positionAmt"])), c)
+                print(f"TP repuesto {name} {p.get('tp_order_id') or p.get('tp_id')} ({c.get('tp_mode')})")
+                changed = True
             except Exception as exc:
                 print("TP perdido; queda el stop:", exc)
         if (side == 1 and px <= p["stop"]) or (side == -1 and px >= p["stop"]):
             amt = abs(float(pos["positionAmt"]))
+            tp_cancel(p)                     # que no quede un límite vivo sin posición
             o = _close(p["symbol"], name, amt, f)
             _record(st, name, p, px, amt, "stop", o)
             st["positions"].pop(name, None)
             changed = True
             continue
-        if (side == 1 and px >= p["target"]) or (side == -1 and px <= p["target"]):
+        # Cerrando por software solo si el TP del exchange ya no existe (red de seguridad).
+        if not tp_alive(p) and ((side == 1 and px >= p["target"])
+                                or (side == -1 and px <= p["target"])):
             amt = abs(float(pos["positionAmt"]))
             f = filters(p["symbol"])
+            tp_cancel(p)
             o = _close(p["symbol"], name, amt, f)
             _record(st, name, p, px, amt, "target", o)
             st["positions"].pop(name, None)
@@ -614,18 +674,10 @@ def manage() -> None:
                         time.sleep(0.5)
                         remain = abs(float(position(name, p["symbol"])["positionAmt"]))
                         algo_cancel(p.get("stop_id"))
-                        algo_cancel(p.get("tp_id"))
-                        so = algo_place({"symbol": p["symbol"], "side": "SELL" if side == 1 else "BUY",
-                                         "positionSide": name, "type": "STOP_MARKET",
-                                         "triggerPrice": fp(entry, f), "quantity": fq(remain, f),
-                                         "workingType": "MARK_PRICE"})
-                        to = algo_place({"symbol": p["symbol"], "side": "SELL" if side == 1 else "BUY",
-                                         "positionSide": name, "type": "TAKE_PROFIT_MARKET",
-                                         "triggerPrice": fp(float(p["target"]), f),
-                                         "quantity": fq(remain, f), "workingType": "MARK_PRICE"})
-                        p.update({"qty": remain, "stop": entry, "partial": True,
-                                  "partial_qty": part, "stop_id": so.get("algoId"),
-                                  "tp_id": to.get("algoId")})
+                        tp_cancel(p)
+                        p.update({"qty": remain, "stop": entry, "partial": True, "partial_qty": part})
+                        stop_place(name, p, f, remain, entry, c)
+                        tp_place(name, p, f, remain, c)
                         print(f"PARCIAL {name} {part} a {px:.2f}; stop BE {entry:.2f}")
                         changed = True
                     except Exception as exc:
@@ -633,7 +685,7 @@ def manage() -> None:
                         # Si falló la reposición, no dejamos la posición sin stop.
                         try:
                             algo_cancel(p.get("stop_id"))
-                            algo_cancel(p.get("tp_id"))
+                            tp_cancel(p)
                             _close(p["symbol"], name, abs(float(position(name, p["symbol"])["positionAmt"])), f)
                         except Exception:
                             pass
@@ -660,7 +712,7 @@ def reset_entries() -> int:
         st["pending"].pop(name, None)
     for name, p in list(st.get("positions", {}).items()):
         algo_cancel(p.get("stop_id"))
-        algo_cancel(p.get("tp_id"))
+        tp_cancel(p)
         pos = position(name, p.get("symbol", symbol))
         if not pos:
             st["positions"].pop(name, None)
@@ -712,6 +764,9 @@ def main() -> int:
         return 2
     PIDFILE.parent.mkdir(parents=True, exist_ok=True)
     PIDFILE.write_text(str(os.getpid()), encoding="utf-8")
+    print(f"ARRANQUE pid={os.getpid()} tp_mode={c.get('tp_mode')} "
+          f"tp_working={c.get('tp_working_type')} stop_working={c.get('stop_working_type')}")
+    heartbeat(extra={"tp_mode": c.get("tp_mode")})
     try:
         while True:
             try:
@@ -740,6 +795,8 @@ def main() -> int:
                 st["range"] = snap.get("range")
                 st["last_bar"] = bar_ts
                 save_state(st)
+                heartbeat(extra={"positions": len(st.get("positions") or {}),
+                                 "pending": len(st.get("pending") or {})})
                 if args.once:
                     break
                 time.sleep(max(args.loop or c["loop_seconds"], 15))
@@ -749,6 +806,7 @@ def main() -> int:
                     return 1
                 time.sleep(30)
     finally:
+        heartbeat(loop=False)
         try:
             if PIDFILE.exists() and PIDFILE.read_text().strip() == str(os.getpid()):
                 PIDFILE.unlink()
