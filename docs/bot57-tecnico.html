@@ -221,9 +221,9 @@ table.cost tr.on td.mono{color:#22d3ee}
         <text x="0" y="140" class="svg-s" fill="#7d8b98">mmr = 0,5 % · L = apalancamiento del pool</text>
         <text x="0" y="196" class="svg-k" fill="#34d399">NIVELES DESDE 47.300</text>
         <text x="0" y="226" class="svg-m" fill="#e6edf3">100×  →  47.063</text>
-        <text x="0" y="250" class="svg-m" fill="#e6edf3">50×   →  46.613</text>
-        <text x="0" y="274" class="svg-m" fill="#e6edf3">25×   →  45.408</text>
-        <text x="0" y="298" class="svg-m" fill="#e6edf3">10×   →  42.522</text>
+        <text x="0" y="250" class="svg-m" fill="#e6edf3">50×   →  46.590</text>
+        <text x="0" y="274" class="svg-m" fill="#e6edf3">25×   →  45.644</text>
+        <text x="0" y="298" class="svg-m" fill="#e6edf3">10×   →  42.806</text>
         <text x="0" y="340" class="svg-s" fill="#fbbf24">el 100× queda a solo −0,5 %: por eso es la zona caliente</text>
       </svg>
     </div>
@@ -369,7 +369,7 @@ table.cost tr.on td.mono{color:#22d3ee}
       </div>
     </div>
     <div class="stack">
-      <div class="card " style=""><div class="ct">Apalancamiento</div><div class="cb"><span class="mono big2">5×</span> <span class="c-mut">aislado por posición</span><div class="mini">la liquidación queda ~10× más lejos que el stop</div></div></div>
+      <div class="card " style=""><div class="ct">Apalancamiento</div><div class="cb"><span class="mono big2">5×</span> <span class="c-mut">aislado por posición</span><div class="mini">la liquidación queda entre 16× y 39× el stop</div></div></div>
       <div class="card " style=""><div class="ct">Combinado</div><div class="cb"><span class="mono big2">1.0 %</span><div class="mini">LONG y SHORT a la vez, 0,5 % cada uno</div></div></div>
       <div class="card " style=""><div class="ct">Freno diario</div><div class="cb"><span class="mono big2">2.0 %</span><div class="mini">al tocar −10 USDT se deja de abrir hasta el día siguiente</div></div></div>
     </div>
@@ -395,7 +395,7 @@ table.cost tr.on td.mono{color:#22d3ee}
     <div class="sq amber"><b>0,50 %</b><span>coste = 28 % del riesgo</span><em>mínimo que usa el bot</em></div>
     <div class="sq green"><b>1,40 %</b><span>coste = 10 % del riesgo</span><em>el stop ideal, si el pool lo permite</em></div>
   </div>
-  <div class="take">A 1,2R con stop fino harían falta 78 % de aciertos. Por eso el mínimo es 2R y 0,5 %.</div><div class="foot"><span>BOT57 · funcionamiento</span><span>09 / 12</span></div>
+  <div class="take">A 1,2R harían falta 78 % de aciertos con stop de 0,2 % y 88 % con 0,15 %: por eso el mínimo es 2R y 0,5 %.</div><div class="foot"><span>BOT57 · funcionamiento</span><span>09 / 12</span></div>
 </div>
 <div class="slide">
   <div class="kick">09 · ARCHIVOS</div><h1>Dónde vive cada cosa</h1><div class="sub">El estado es un JSON legible: se puede auditar a mano sin abrir el código.</div>
@@ -497,15 +497,15 @@ table.cost tr.on td.mono{color:#22d3ee}
   <div class="ev">
     <div class="ev-k">REGISTRO ACTUAL · TESTNET</div>
     <div class="ev-grid">
-      <div><b>56</b><span>registros</span></div>
+      <div><b>56</b><span>registros = 33 cierres + 23 parciales</span></div>
       <div><b>47 h</b><span>en marcha</span></div>
       <div><b>39</b><span>cortos</span></div>
       <div><b>17</b><span>largos</span></div>
-      <div><b>45</b><span>a favor</span></div>
-      <div><b>11</b><span>en contra</span></div>
+      <div><b>45</b><span>ganadoras</span></div>
+      <div><b>11</b><span>perdedoras</span></div>
       <div><b class="c-amber">+36,17</b><span>USDT virtuales</span></div>
     </div>
-    <div class="ev-note">El parcial del 50 % se cuenta como registro positivo: el acierto real es menor.
+    <div class="ev-note">Los 56 registros son 33 operaciones cerradas más 23 parciales; el parcial se cuenta como acierto, así que el 80 % está inflado.
     Con este tamaño de muestra no se puede afirmar nada sobre rentabilidad.</div>
   </div>
   <div class="take">Con esta muestra no se puede afirmar rentabilidad: solo que el mecanismo funciona.</div><div class="foot"><span>BOT57 · funcionamiento</span><span>12 / 12</span></div>
