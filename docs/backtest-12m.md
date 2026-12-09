@@ -103,6 +103,41 @@ Qué dicen los números:
 Conclusión de esta vía: la atribución por volumen taker **es mejor método y
 debería quedarse**, pero no cambia la decisión: sigue sin haber 14 pb de señal.
 
+## Tercera prueba: el barrido como continuación
+
+La hipótesis contraria: la cascada **atraviesa** el nivel y sigue. Sin entrada ni
+stop: solo se mide el desplazamiento posterior al barrido, firmado en la dirección
+del barrido. Barrido = la vela atraviesa el borde del pool y cierra del otro lado.
+Deduplicado 24 h por nivel. 1.930 eventos en 12 meses.
+
+| horizonte | media pb | mediana | t | % a favor | % supera 14 pb | n |
+|---|---:|---:|---:|---:|---:|---:|
+| 5 min | −0,29 | −1,65 | −0,60 | 45 % | 17 % | 1.930 |
+| 15 min | −0,93 | −2,89 | −1,12 | 44 % | 23 % | 1.930 |
+| 25 min | −1,79 | −3,13 | −1,74 | 45 % | 27 % | 1.930 |
+| 75 min | **−4,05** | −4,83 | **−2,33** | 46 % | 34 % | 1.930 |
+| 150 min | −4,31 | −4,36 | −1,98 | 47 % | 37 % | 1.930 |
+| 300 min | −3,61 | −4,36 | −1,30 | 48 % | 41 % | 1.930 |
+
+Por profundidad del barrido (cuartiles, markout a 75 min): −1,00 · −2,26 · −9,09
+(t −2,65) · −3,84 pb. Ningún grupo muestra continuación; el más profundo tampoco.
+
+**El signo es negativo en todos los horizontes**: tras barrer un pool, el precio
+tiende a volver, no a seguir. Es exactamente lo que decía la hipótesis original
+del bot, medida desde el otro lado.
+
+## Qué queda demostrado
+
+| Hipótesis | Signo | Magnitud | ¿Paga 14 pb? |
+|---|---|---|---|
+| Rebote en el nivel (BOT57) | positivo | +2,2 pb a 25 min | No |
+| Continuación tras el barrido | negativo (revierte) | −4,1 pb a 75 min | No |
+| Niveles aleatorios (control) | nulo | −9,5 pb neto | No |
+
+El fenómeno es real y consistente en las dos direcciones, pero su tamaño es de
+**2 a 4 puntos base** y operar cuesta **14**. Ni la hipótesis ni su contraria
+sobreviven al peaje. No es un problema de parámetros: es de escala.
+
 ## Reproducir
 
 ```bash
