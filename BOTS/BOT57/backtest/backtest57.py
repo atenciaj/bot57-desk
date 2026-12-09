@@ -105,7 +105,10 @@ def load(months: list[str]) -> dict:
 class Mapa:
     """Reproduce liqmap.build as-of cada vela, con ventana y semivida."""
 
-    def __init__(self, d: dict, window: int = 500, half_life_h: float = 12.0):
+    def __init__(self, d: dict, window: int = 500, half_life_h: float = 12.0,
+                 attrib: str = "color", min_imb: float = 0.0, weight_imb: bool = False):
+        """attrib: "color" = lado por el signo de la vela (lo que hace el bot hoy);
+        "taker" = lado por el desequilibrio del volumen agresivo de esa vela."""
         self.d = d
         self.W = window
         self.hl = half_life_h
@@ -116,11 +119,19 @@ class Mapa:
         di[1:] = np.diff(oi)
         ret = np.zeros(n)
         ret[1:] = np.diff(d["close"]) / d["close"][:-1]
+        vol = np.where(d["vol"] > 0, d["vol"], np.nan)
+        self.imb = np.nan_to_num((2 * d["taker_buy"] - d["vol"]) / vol)
         self.doi = np.where(di > 0, di, 0.0)
         self.ret = ret
-        self.side = np.where(ret > 0, 1, -1)
         self.entry = d["close"]
-        self.valid = (np.abs(ret) >= 0.0002) & (self.doi > 0)
+        if attrib == "taker":
+            self.side = np.where(self.imb > 0, 1, -1)
+            self.wmult = (0.5 + np.abs(self.imb)) if weight_imb else np.ones(n)
+            self.valid = (np.abs(self.imb) >= min_imb) & (self.doi > 0)
+        else:
+            self.side = np.where(ret > 0, 1, -1)
+            self.wmult = np.ones(n)
+            self.valid = (np.abs(ret) >= 0.0002) & (self.doi > 0)
         self.valid[0] = False
 
     def series_at(self, i: int) -> tuple[dict, np.ndarray] | None:
@@ -131,7 +142,7 @@ class Mapa:
             return None
         price = float(self.d["close"][i])
         age_h = (self.d["ts"][i] - self.d["ts"][js]) / 3_600_000.0
-        w = self.doi[js] * (0.5 ** (age_h / self.hl))
+        w = self.doi[js] * (0.5 ** (age_h / self.hl)) * self.wmult[js]
         ent = self.entry[js]
         side = self.side[js]
         out = {}
@@ -214,8 +225,10 @@ SLIP_STOP = 0.0005
 
 # ----------------------------------------------------------------- motor
 def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
-        seed: int = 7, use_partial: bool = True, verbose: bool = False) -> dict:
-    mp = Mapa(d, window=int(c.get("range_lookback", 96)) * 5)
+        seed: int = 7, use_partial: bool = True, attrib: str = "color",
+        min_imb: float = 0.0, weight_imb: bool = False, verbose: bool = False) -> dict:
+    mp = Mapa(d, window=int(c.get("range_lookback", 96)) * 5, attrib=attrib,
+              min_imb=min_imb, weight_imb=weight_imb)
     rnd = random.Random(seed)
     n = len(d["ts"])
     trades = []
@@ -430,6 +443,9 @@ def main() -> int:
     ap.add_argument("--months", nargs="+", default=["2026-08"])
     ap.add_argument("--control", default="none", choices=["none", "random", "mirror"])
     ap.add_argument("--no-costs", action="store_true")
+    ap.add_argument("--attrib", default="color", choices=["color", "taker"])
+    ap.add_argument("--min-imb", type=float, default=0.0)
+    ap.add_argument("--weight-imb", action="store_true")
     ap.add_argument("--config", default=str(BOT / "config.json"))
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--no-partial", action="store_true")
@@ -466,7 +482,8 @@ def main() -> int:
           f"{dt.datetime.utcfromtimestamp(d['ts'][0]/1000):%Y-%m-%d} → "
           f"{dt.datetime.utcfromtimestamp(d['ts'][-1]/1000):%Y-%m-%d}")
     res = run(d, c, control=args.control, max_hold_bars=args.max_hold,
-              use_partial=not args.no_partial)
+              use_partial=not args.no_partial, attrib=args.attrib,
+              min_imb=args.min_imb, weight_imb=args.weight_imb)
     if args.show:
         for t in res["trades"][:args.show]:
             print(f"  {dt.datetime.utcfromtimestamp(t['ts']/1000):%m-%d %H:%M} {t['side']:5} "

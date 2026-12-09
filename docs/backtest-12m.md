@@ -72,6 +72,37 @@ Para que esto cambie hace falta una de tres, y ninguna es un parámetro:
    que el movimiento típico son 3-5 pb, así que un objetivo realista estaría a esa
    escala, no a 1-3 %.
 
+## Segunda prueba: atribución por volumen taker
+
+Cambio de método, no de parámetros: en vez de suponer el lado por el color de la
+vela (*si subió, fueron largos*), se usa el desequilibrio del volumen agresivo de
+esa misma vela (`taker_buy_volume` de los klines). Criterio fijado **antes** de
+mirar resultados: el markout a 25 min debe superar el coste de ida y vuelta (14 pb).
+
+| Atribución | n | R medio | PF | markout 25 min | t | mediana | markout 75 min |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Color de vela (la del bot) | 771 | −0,178 | 0,71 | +2,17 pb | 1,49 | +3,22 | −0,15 |
+| Taker, todos los cubos | 961 | **−0,082** | **0,86** | +2,04 pb | 1,64 | +3,24 | **+2,00** |
+| Taker, \|imb\| ≥ 0,05 | 909 | −0,093 | 0,84 | +1,38 pb | 1,06 | +3,60 | +1,97 |
+| Taker, \|imb\| ≥ 0,10 | 850 | −0,142 | 0,77 | +1,63 pb | 1,19 | +2,93 | −1,36 |
+| Taker, \|imb\| ≥ 0,20 | 654 | −0,160 | 0,73 | −1,08 pb | −0,65 | +2,14 | −1,00 |
+| Taker ponderado por \|imb\| | 944 | −0,118 | 0,80 | +1,84 pb | 1,46 | +3,50 | +2,76 |
+
+Qué dicen los números:
+
+- **No pasa el criterio.** La mejor variante da 2,2 pb de markout contra 14 pb de
+  coste. Ni acercándose.
+- **Pero el taker sí aporta**: el R medio mejora de −0,178 a −0,082 (PF 0,71 → 0,86)
+  y, sobre todo, el nivel **deja de deshacerse a los 75 minutos** (−0,15 pb con
+  color de vela, +2,00 pb con taker). El nivel aguanta el doble, sigue siendo
+  demasiado pequeño.
+- **Filtrar por desequilibrio grande empeora** (≥ 0,10 y ≥ 0,20 pierden la señal):
+  los cubos con |imb| moderado son los que llevan la información.
+- Con seis variantes probadas, un t de 1,6 es ruido. No hay nada que celebrar.
+
+Conclusión de esta vía: la atribución por volumen taker **es mejor método y
+debería quedarse**, pero no cambia la decisión: sigue sin haber 14 pb de señal.
+
 ## Reproducir
 
 ```bash
@@ -79,4 +110,5 @@ python backtest/fetch_vision.py --months 2025-12 2026-11   # 377 ficheros, 25 MB
 python backtest/backtest57.py --months 2025-12 2026-11
 python backtest/diag57.py                                  # costes vs señal
 python backtest/sweep57.py                                 # rejilla de sensibilidad
+python backtest/attrib57.py                                # color de vela vs taker
 ```
