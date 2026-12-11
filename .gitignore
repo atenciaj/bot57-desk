@@ -39,6 +39,8 @@ venv/
 Thumbs.db
 desktop.ini
 *.vbs
+# ...salvo los lanzadores del bot, que son parte de cómo se opera
+!BOTS/BOT57/*.vbs
 
 # Capturas y artefactos de trabajo
 *.png
