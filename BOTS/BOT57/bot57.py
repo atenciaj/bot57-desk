@@ -20,6 +20,8 @@ import math
 import os
 import sys
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -122,7 +124,10 @@ def regime(c: dict) -> dict:
     lb = int(rc.get("slope_lookback", 6))
     out: dict = {"enabled": True, "tf": tf, "ema": n, "bias": 0}
     try:
-        ks = liqmap.klines(c["symbol"], tf, n + lb + 10)
+        try:                             # misma serie que se opera: la del venue
+            ks = venue_klines(c["symbol"], tf, n + lb + 10, ttl=120)
+        except Exception:
+            ks = liqmap.klines(c["symbol"], tf, n + lb + 10)
         closes = [float(k[4]) for k in ks]
         ema = _ema(closes, n)
         if len(ema) > lb:
@@ -145,6 +150,174 @@ def vetoed(side: int, rc: dict) -> bool:
     if not (rc or {}).get("enabled", False) or bias == 0:
         return False
     return bias != side
+
+
+# ---------------------------------------------------------------------------
+# Contexto multi-temporal: en qué estado está el precio en 1m, 15m, 1h, 4h y 1d.
+#
+# Tres estados, decididos con dos cosas que se pueden medir y repetir:
+#   ADX(14) con +DI/-DI  -> fuerza y dirección del movimiento.
+#   pendiente de la EMA50 -> dirección sostenida (no una vela suelta).
+# Alcista  : ADX >= 25, +DI > -DI, EMA50 sube y el precio está por encima.
+# Bajista  : lo mismo al revés.
+# Lateral  : ADX < 25 o señales cruzadas (sin dirección clara).
+#
+# El sesgo suma cada temporalidad pesada por su jerarquía (el día manda más que
+# el minuto): score ∈ [-1,1]. Positivo = los largos tienen el camino más fácil,
+# negativo = los cortos. Esa es la respuesta a "qué zona es más fácil de tomar".
+# ---------------------------------------------------------------------------
+_MTF_CACHE: dict = {"ts": 0.0, "key": "", "val": None}
+
+_TF_DEFAULT = {"1m": 0.5, "15m": 1.0, "1h": 1.5, "4h": 2.0, "1d": 2.5}
+_RULE_DEFAULT = {"ema_fast": 20, "ema_slow": 50, "ema_trend": 200, "adx_n": 14,
+                 "adx_trend": 25.0, "adx_flat": 20.0, "slope_lookback": 10,
+                 "min_slope_pct": 0.05}
+
+
+def _smooth(vals: list[float], n: int) -> list[float | None]:
+    """Media de Wilder (RMA): la que usa el ADX original. None hasta n-1."""
+    out: list[float | None] = [None] * len(vals)
+    if len(vals) < n:
+        return out
+    acc = sum(vals[:n]) / n
+    out[n - 1] = acc
+    for i in range(n, len(vals)):
+        acc = (acc * (n - 1) + vals[i]) / n
+        out[i] = acc
+    return out
+
+
+def adx_di(ks: list[list], n: int = 14) -> dict | None:
+    """ADX con +DI/-DI (Wilder). None si no hay velas suficientes."""
+    if len(ks) < 3 * n:
+        return None
+    h = [float(k[2]) for k in ks]
+    l = [float(k[3]) for k in ks]
+    c = [float(k[4]) for k in ks]
+    tr, pdm, ndm = [], [], []
+    for i in range(1, len(c)):
+        tr.append(max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])))
+        up = h[i] - h[i - 1]
+        dn = l[i - 1] - l[i]
+        pdm.append(up if (up > dn and up > 0) else 0.0)
+        ndm.append(dn if (dn > up and dn > 0) else 0.0)
+    atr = _smooth(tr, n)
+    sp = _smooth(pdm, n)
+    sn = _smooth(ndm, n)
+    dx: list[float] = []
+    p_last = m_last = None
+    for a, p, q in zip(atr, sp, sn):
+        if not a or p is None or q is None:
+            dx.append(0.0)
+            continue
+        pdi = 100.0 * p / a
+        mdi = 100.0 * q / a
+        p_last, m_last = pdi, mdi
+        s = pdi + mdi
+        dx.append(100.0 * abs(pdi - mdi) / s if s else 0.0)
+    adx = _smooth(dx, n)
+    if p_last is None or not adx or adx[-1] is None:
+        return None
+    return {"adx": round(float(adx[-1]), 1), "plus": round(p_last, 1), "minus": round(m_last, 1)}
+
+
+def tf_state(ks: list[list], rules: dict | None = None) -> dict:
+    """Estado de una temporalidad: alcista / bajista / lateral + fuerza."""
+    r = dict(_RULE_DEFAULT)
+    r.update(rules or {})
+    closes = [float(k[4]) for k in ks]
+    if len(closes) < 20:
+        return {"state": "lateral", "dir": 0, "adx": 0.0, "slope_pct": 0.0,
+                "strength": 0.0, "close": closes[-1] if closes else 0.0, "bars": len(closes)}
+    lb = int(r["slope_lookback"])
+    es = _ema(closes, int(r["ema_slow"]))
+    et = _ema(closes, int(r["ema_trend"])) if len(closes) >= int(r["ema_trend"]) else []
+    d = adx_di(ks, int(r["adx_n"]))
+    slope = ((es[-1] / es[-1 - lb]) - 1.0) * 100 if len(es) > lb and es[-1 - lb] else 0.0
+    dirn = 0
+    if d and d["plus"] > d["minus"] and slope > 0 and closes[-1] >= es[-1]:
+        dirn = 1
+    elif d and d["minus"] > d["plus"] and slope < 0 and closes[-1] <= es[-1]:
+        dirn = -1
+    trending = bool(d and d["adx"] >= float(r["adx_trend"])
+                    and abs(slope) >= float(r["min_slope_pct"]))
+    state = ("up" if dirn > 0 else "down") if (trending and dirn) else "lateral"
+    strength = 0.0
+    if d:
+        strength = min(1.0, max(0.0, (d["adx"] - float(r["adx_flat"])) / 20.0))
+        if state == "lateral":
+            strength *= 0.5          # sin dirección, la fuerza no pesa igual
+    return {"state": state, "dir": dirn if trending else 0,
+            "adx": (d or {}).get("adx", 0.0), "plus": (d or {}).get("plus"),
+            "minus": (d or {}).get("minus"),
+            "slope_pct": round(slope, 3), "strength": round(strength, 3),
+            "close": closes[-1], "ema_slow": round(es[-1], 2),
+            "ema_trend": round(et[-1], 2) if et else None, "bars": len(closes)}
+
+
+def mtf_context(c: dict, ttl: float | None = None) -> dict:
+    """Estado del mercado en 1m/15m/1h/4h/1d y qué lado tiene el camino fácil."""
+    cc = dict(c.get("mtf") or {})
+    if not cc.get("enabled", True):
+        return {"enabled": False, "state": "sin contexto", "bias": 0, "score": 0.0,
+                "side": "NEUTRAL", "tfs": {}}
+    tfs = cc.get("tfs") or _TF_DEFAULT
+    ttl = float(ttl if ttl is not None else cc.get("cache_seconds", 30))
+    key = f"{c.get('symbol')}|{json.dumps(tfs, sort_keys=True)}|{json.dumps(cc.get('rules') or {}, sort_keys=True)}"
+    now = time.time()
+    if _MTF_CACHE["val"] and _MTF_CACHE["key"] == key and now - float(_MTF_CACHE["ts"]) < ttl:
+        return dict(_MTF_CACHE["val"])
+    rows: dict[str, dict] = {}
+    num = den = 0.0
+    bars = max(260, int(cc.get("bars", 300)))
+    for tf, w in tfs.items():
+        try:
+            ks = venue_klines(str(c.get("symbol", "BTCUSDT")), tf, bars, ttl=ttl)
+        except Exception:
+            try:
+                ks = liqmap.klines(str(c.get("symbol", "BTCUSDT")), tf, bars)
+            except Exception:
+                continue
+        st = tf_state(ks, cc.get("rules"))
+        st["weight"] = float(w)
+        rows[tf] = st
+        num += float(w) * float(st["dir"]) * float(st["strength"])
+        den += float(w)
+    score = round(num / den, 3) if den else 0.0
+    thr = float(cc.get("bias_threshold", 0.25))
+    bias = 1 if score >= thr else (-1 if score <= -thr else 0)
+    up = sum(1 for s in rows.values() if s["state"] == "up")
+    dn = sum(1 for s in rows.values() if s["state"] == "down")
+    lat = len(rows) - up - dn
+    # Conflicto: las dos temporalidades grandes apuntan a lados distintos.
+    big = [rows.get("4h", {}).get("dir", 0), rows.get("1d", {}).get("dir", 0)]
+    conflict = bool(big[0] and big[1] and big[0] != big[1])
+    state = "alcista" if bias > 0 else ("bajista" if bias < 0 else "lateral")
+    val = {"enabled": True, "score": score, "bias": bias, "state": state,
+           "side": "LONG" if bias > 0 else ("SHORT" if bias < 0 else "NEUTRAL"),
+           "counts": {"up": up, "down": dn, "lateral": lat},
+           "conflict": conflict, "tfs": rows, "ts": int(now * 1000)}
+    _MTF_CACHE.update(ts=now, key=key, val=val)
+    return dict(val)
+
+
+def mtf_gate(side: int, ctx: dict, c: dict) -> tuple[bool, str]:
+    """¿Se puede tomar este lado con el contexto actual? (modo shadow solo anota)."""
+    cc = dict(c.get("mtf") or {})
+    if not ctx.get("enabled") or not cc.get("enabled", True):
+        return True, "sin contexto"
+    bias = int(ctx.get("bias") or 0)
+    sc = float(ctx.get("score") or 0.0)
+    mode = str(cc.get("mode", "shadow"))
+    if int(side) == 0:
+        return True, "—"
+    if bias == 0:
+        return True, f"lateral {sc:+.2f} (dos lados)"
+    want = 1 if bias > 0 else -1
+    tag = ("a favor" if int(side) == want else "contra") + f" {ctx.get('state')} {sc:+.2f}"
+    if mode != "enforce":
+        return True, tag + " · shadow"
+    return (int(side) == want), tag
 
 
 # ---------------------------------------------------------------------------
@@ -200,12 +373,136 @@ def _cost_r(notional: float, risk_usd: float, c: dict) -> float:
     return round(notional * fric / risk_usd, 3)
 
 
+# ---------------------------------------------------------------------------
+# Una sola referencia de precio: la del venue donde viven las órdenes.
+#
+# El mapa de pools necesita el histórico de OI y ese histórico SOLO existe en el
+# mercado real (fapi.binance.com). Las órdenes de BOT57 viven en testnet, cuyo
+# libro es otro y su precio se separa del real (medido: mediana +0,01 %, 5-95 %
+# entre -0,20 % y +0,22 %, picos de ±2 %). Si el nivel se deja en precio real, la
+# gráfica del venue nunca lo toca y el fill llega donde no se ve.
+#
+# Solución: se conserva la geometría del mapa (distancia % respecto al precio) y
+# se reancla al precio del venue. Nivel, stop, objetivo, rango y gráfica quedan
+# en la misma serie; el precio de los datos se guarda en `data_price` para poder
+# auditar la traslación.
+# ---------------------------------------------------------------------------
+_VENUE_CACHE: dict = {"ts": 0.0, "px": 0.0}
+
+
+def _env_value(key: str) -> str:
+    for p in (ROOT / ".env", ROOT.parent.parent / "BOT" / ".env"):
+        try:
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+        except Exception:
+            continue
+    return os.environ.get(key, "")
+
+
+def _venue_base() -> str:
+    return (_env_value("BINANCE_FUTURES_BASE_BOT57")
+            or "https://testnet.binancefuture.com").rstrip("/")
+
+
+def _venue_get(path: str, params: dict) -> object:
+    url = f"{_venue_base()}{path}?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "bot57/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.load(resp)
+
+
+_VKLINE_CACHE: dict = {"ts": 0.0, "key": "", "rows": None}
+
+
+def venue_klines(symbol: str, interval: str = "5m", limit: int = 500,
+                 ttl: float = 15.0) -> list[list]:
+    """Velas del venue de ejecución: la serie que se puede operar de verdad."""
+    key = f"{symbol}|{interval}|{limit}"
+    now = time.time()
+    if (_VKLINE_CACHE["rows"] and _VKLINE_CACHE["key"] == key
+            and now - float(_VKLINE_CACHE["ts"]) < ttl):
+        return _VKLINE_CACHE["rows"]
+    rows = _venue_get("/fapi/v1/klines", {"symbol": symbol, "interval": interval,
+                                          "limit": limit})
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("klines vacías del venue")
+    _VKLINE_CACHE.update(ts=now, key=key, rows=rows)
+    return rows
+
+
+def venue_price(symbol: str | None = None, ttl: float = 10.0) -> float:
+    """Último precio del venue de ejecución (testnet), cacheado `ttl` segundos."""
+    now = time.time()
+    if _VENUE_CACHE["px"] and now - float(_VENUE_CACHE["ts"]) < ttl:
+        return float(_VENUE_CACHE["px"])
+    sym = symbol or str(cfg().get("symbol", "BTCUSDT"))
+    try:
+        px = float(_venue_get("/fapi/v1/ticker/price", {"symbol": sym})["price"])
+    except Exception:
+        return 0.0
+    _VENUE_CACHE.update(ts=now, px=px)
+    return px
+
+
+def _scale_bounds(obj, s: float) -> None:
+    """Multiplica por `s` los bordes from/to de las zonas, in place."""
+    if isinstance(obj, list):
+        for it in obj:
+            _scale_bounds(it, s)
+    elif isinstance(obj, dict):
+        for k, v in list(obj.items()):
+            if k in ("from", "to") and isinstance(v, (int, float)):
+                obj[k] = float(v) * s
+            elif isinstance(v, (list, dict)):
+                _scale_bounds(v, s)
+
+
+def align_to_venue(snap: dict, ks: list[list], c: dict) -> tuple[dict, list[list], float]:
+    """Traduce el mapa al precio del venue de ejecución; devuelve (snap, ks, s)."""
+    if not c.get("venue_align", True):
+        return snap, ks, 1.0
+    real = float(snap.get("price") or 0)
+    ven = venue_price(c.get("symbol"), float(c.get("venue_align_ttl", 10)))
+    if real <= 0 or ven <= 0:
+        return snap, ks, 1.0
+    s = ven / real
+    snap = dict(snap)
+    snap["basis_pct"] = round((s - 1.0) * 100, 4)
+    snap["data_price"] = round(real, 2)
+    snap["price"] = round(ven, 8)
+    for key in ("pools", "all_pools"):
+        if isinstance(snap.get(key), dict):
+            snap[key] = json.loads(json.dumps(snap[key]))
+            _scale_bounds(snap[key], s)
+    if isinstance(snap.get("grid"), list):
+        snap["grid"] = [round(float(g) * s, 8) for g in snap["grid"]]
+    # La serie que se dibuja y se opera es la del venue, no la real escalada:
+    # si el venue responde, manda su vela; si no, se usa la real trasladada.
+    try:
+        kout = venue_klines(str(c.get("symbol", "BTCUSDT")), "5m", len(ks))
+    except Exception:
+        kout = []
+        for k in ks:
+            row = list(k)
+            for i in (1, 2, 3, 4):
+                try:
+                    row[i] = float(row[i]) * s
+                except Exception:
+                    pass
+            kout.append(row)
+    return snap, kout, s
+
+
 def snapshot(c: dict) -> tuple[dict, list[list]]:
     ks = liqmap.klines(c["symbol"], "5m", 500)
     snap = liqmap.snapshot(c["symbol"], "5m", "5m", limit=500,
                            bucket_pct=float(c["bucket_pct"]),
                            min_score=float(c["min_zone_score"]),
                            min_len=int(c["min_len"]), window=3)
+    snap, ks, _ = align_to_venue(snap, ks, c)
     return snap, ks
 
 
@@ -593,14 +890,26 @@ def setups(snap: dict, ks: list[list], c: dict, ignore_approach: bool = False) -
     rc = regime(c)
     rmode = str((c.get("regime") or {}).get("mode", "enforce"))
     snap["regime"] = rc
+    # Contexto multi-temporal: dice qué lado tiene el camino fácil ahora mismo.
+    # Con mtf.mode = "enforce" el lado contrario al sesgo se descarta; en
+    # "shadow" solo se anota en la señal y en el DESK.
+    ctx = mtf_context(c)
+    snap["mtf"] = ctx
     kept = []
     for s in (long_s, short_s):
         if not s:
             continue
+        ok_mtf, why = mtf_gate(int(s["side"]), ctx, c)
+        s["mtf"] = {"score": ctx.get("score"), "state": ctx.get("state"),
+                    "side": (ctx.get("tfs") or {}).get("4h", {}).get("state"),
+                    "allowed": ok_mtf, "why": why}
         blocked = vetoed(int(s["side"]), rc)
         s["regime"] = {"bias": rc.get("bias"), "vetoed": blocked,
                        "mode": rmode, "tf": rc.get("tf")}
         if blocked and rmode == "enforce":
+            continue
+        if not ok_mtf:
+            log(f"MTF descarta {s['side_name']}: {why}")
             continue
         kept.append(s)
     long_s = next((s for s in kept if int(s["side"]) == 1), None)
@@ -635,6 +944,16 @@ def print_scan(c: dict) -> None:
         print(f"TENDENCIA {rc.get('tf')} EMA{rc.get('ema')}: {bias} · precio "
               f"{rc.get('price')} vs EMA {rc.get('ema_last')} · pendiente "
               f"{rc.get('slope_pct')}% · modo {(c.get('regime') or {}).get('mode')}")
+    mtf = snap.get("mtf") or {}
+    if mtf.get("enabled"):
+        arrow = {"up": "↑", "down": "↓", "lateral": "→"}
+        parts = [f"{tf}{arrow.get(s.get('state'), '?')} ADX{s.get('adx')}"
+                 for tf, s in (mtf.get("tfs") or {}).items()]
+        print(f"CONTEXTO MTF: {' · '.join(parts)}")
+        print(f"SESGO: {mtf.get('state')} {mtf.get('score'):+.2f} · "
+              f"lado fácil = {mtf.get('side')}"
+              + (" · 4h y 1d en conflicto" if mtf.get("conflict") else "")
+              + f" · modo {(c.get('mtf') or {}).get('mode')}")
     rng = snap.get("range") or {}
     if rng:
         print(f"RANGO {rng.get('lookback')} velas: {rng.get('low')} – {rng.get('high')} "
@@ -660,6 +979,7 @@ def paper_once(c: dict) -> dict:
                 open_signal(st, s, c)
         st["last_bar"] = bar_ts
     st["marks"] = {"price": round(float(snap["price"]), 2), "ts": int(time.time() * 1000)}
+    st["mtf"] = snap.get("mtf")
     save(st)
     return st
 
@@ -722,6 +1042,32 @@ def selftest(c: dict) -> int:
     # Un fill más viejo que la ventana ya no bloquea el pool.
     viejo = [{"side": "LONG", "mid": 99.3, "ts": time.time() - 25 * 3600}]
     ok = ok and not pool_seen(viejo, "LONG", z, c)
+
+    # Contexto multi-temporal: estados deterministas con velas sintéticas.
+    up_ks = [[i, 100 + i * 0.5, 100 + i * 0.5 + 0.2, 100 + i * 0.5 - 0.2, 100 + i * 0.5, 0]
+             for i in range(320)]
+    dn_ks = [[i, 260 - i * 0.5, 260 - i * 0.5 + 0.2, 260 - i * 0.5 - 0.2, 260 - i * 0.5, 0]
+             for i in range(320)]
+    flat_ks = [[i, 100 + (0.6 if i % 2 else -0.6), 100.9 if i % 2 else 100.4,
+                100.4 if i % 2 else 99.1, 100 + (0.6 if i % 2 else -0.6), 0]
+               for i in range(320)]
+    su = tf_state(up_ks)
+    sd = tf_state(dn_ks)
+    sf = tf_state(flat_ks)
+    ok = ok and su["state"] == "up" and su["dir"] == 1
+    ok = ok and sd["state"] == "down" and sd["dir"] == -1
+    ok = ok and sf["state"] == "lateral" and sf["dir"] == 0
+    ok = ok and 0.0 <= su["strength"] <= 1.0
+
+    # La compuerta solo bloquea en enforce y solo contra el sesgo.
+    ctx_up = {"enabled": True, "bias": 1, "score": 0.5, "state": "alcista"}
+    ctx_lat = {"enabled": True, "bias": 0, "score": 0.05, "state": "lateral"}
+    c_enf = {**c, "mtf": {"enabled": True, "mode": "enforce"}}
+    c_sha = {**c, "mtf": {"enabled": True, "mode": "shadow"}}
+    ok = ok and mtf_gate(1, ctx_up, c_enf)[0] is True
+    ok = ok and mtf_gate(-1, ctx_up, c_enf)[0] is False
+    ok = ok and mtf_gate(-1, ctx_up, c_sha)[0] is True
+    ok = ok and mtf_gate(1, ctx_lat, c_enf)[0] is True and mtf_gate(-1, ctx_lat, c_enf)[0] is True
 
     print("selftest", "ok" if ok else "FAIL")
     return 0 if ok else 1

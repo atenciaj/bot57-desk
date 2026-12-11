@@ -74,6 +74,7 @@ def main() -> int:
     ap.add_argument("--months", nargs=2, default=["2025-12", "2026-11"])
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--symbol", default="BTCUSDT")
+    ap.add_argument("--interval", default="5m")
     args = ap.parse_args()
     KL.mkdir(parents=True, exist_ok=True)
     ME.mkdir(parents=True, exist_ok=True)
@@ -83,8 +84,8 @@ def main() -> int:
 
     jobs = []
     for mth in months:
-        name = f"{args.symbol}-5m-{mth}.zip"
-        jobs.append((f"{BASE}/monthly/klines/{args.symbol}/5m/{name}", KL / name))
+        name = f"{args.symbol}-{args.interval}-{mth}.zip"
+        jobs.append((f"{BASE}/monthly/klines/{args.symbol}/{args.interval}/{name}", KL / name))
     for mth in months:
         for day in days_of(mth):
             name = f"{args.symbol}-metrics-{day}.zip"

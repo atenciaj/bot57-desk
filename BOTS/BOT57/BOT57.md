@@ -215,3 +215,169 @@ BOT57 ya no espera una vela de barrido para entrar: selecciona el pool 100x de
 mayor peso, coloca un límite en su borde cuando el precio se aproxima y espera
 el fill. El fill es la confirmación de la orden; si no llega en 30 minutos, el
 límite se cancela y el bot sigue escaneando.
+
+## Referencia única de precio (2026-12-10)
+
+El gráfico del DESK dibujaba velas del mercado **real** (`fapi.binance.com`)
+mientras las órdenes viven en **testnet**: dos libros distintos. Medido sobre
+2.000 velas de 5 m: el precio de testnet se separa del real con mediana +0,01 %,
+pero el 5–95 % cae entre −0,20 % y +0,22 % y hay picos de ±2 %. Con una ventana
+de aproximación de 0,6 % y un recálculo a 0,12 %, esa diferencia decide si el
+límite se llena o no se toca nunca.
+
+Ahora hay **una sola referencia: el precio del venue donde se ejecuta** (testnet).
+
+- El DESK trae velas, watchlist, quotes y mapa del venue de ejecución y lo marca
+  con la etiqueta `TESTNET`. La línea punteada `MARK` es el precio de marca, el
+  que dispara stops y liquidaciones, igual que en cualquier exchange de futuros.
+- `bot57.py` calcula el mapa con OI real (el histórico de OI **solo existe** en
+  el mercado real) y lo **reancla** al precio del venue conservando la geometría:
+  `nivel_venue = precio_venue × (1 + distancia_real)`. Nivel, stop, objetivo,
+  rango y velas quedan en la misma serie que el gráfico.
+- `snap["data_price"]` guarda el precio real de los datos y `snap["basis_pct"]`
+  la traslación aplicada, para poder auditar. Se apaga con `venue_align: false`.
+
+Stops siguen en `MARK_PRICE` a propósito (evita mechas finas del libro de
+testnet); por eso la línea MARK está a la vista. Si se quiere que el stop se
+lea en la misma serie que las velas, se cambia `stop_working_type` a
+`CONTRACT_PRICE`.
+
+Medido el 2026-12-10 sobre 3.000 velas de 5 m de testnet para decidirlo:
+|mark − último| mediana 0,015 %, p90 0,095 %, p99 0,366 %, máximo 1,98 %; solo el
+2,7 % de las velas supera 0,2 % y el 0,7 % supera 0,5 %. Contra un stop de
+0,5–1,2 %, la referencia apenas mueve el resultado salvo en esas colas, que son
+justo las mechas de libro fino. Se queda en `MARK_PRICE`: es la serie que
+liquida y la que protege del ruido. Solo tendría sentido `CONTRACT_PRICE` en un
+libro muy fino donde el índice de marca no refleje el mercado.
+
+## Contexto multi-temporal (1m · 15m · 1h · 4h · 1d)
+
+Cada pasada clasifica el precio en las cinco temporalidades y dice qué lado
+tiene el camino fácil. Reglas deterministas, sin discreción:
+
+- **Alcista**: ADX(14) ≥ 25, +DI > −DI, EMA50 sube y el precio está por encima.
+- **Bajista**: lo mismo al revés.
+- **Lateral**: ADX < 25 o señales cruzadas.
+
+El sesgo suma cada temporalidad pesada por jerarquía (1m 0,5 · 15m 1 · 1h 1,5 ·
+4h 2 · 1d 2,5) y da un `score` en [−1, 1]: positivo = largos más fáciles,
+negativo = cortos. Umbral de sesgo: |score| ≥ 0,25. Todo sale del venue de
+ejecución (`venue_klines`), así que la clasificación y las velas son la misma
+serie. Vive en `bot57.mtf_context()`, se guarda en `live.json["mtf"]` y el DESK
+lo pinta en la tarjeta de BOT57.
+
+`mtf.mode` es `shadow`: se anota y se muestra, pero **no bloquea** señales.
+Medido con 12 meses (949 señales, 2025-12 → 2026-11):
+
+| cubeta | n | acierto | R medio | PF |
+|---|---:|---:|---:|---:|
+| a favor del sesgo | 433 | 51,7 % | −0,110 | 0,81 |
+| contra el sesgo | 78 | 42,3 % | −0,262 | 0,62 |
+| lateral | 438 | 48,9 % | −0,174 | 0,72 |
+| **todo** | 949 | 49,6 % | **−0,152** | **0,75** |
+| enforce (descarta contra) | 910 | 50,4 % | −0,141 | 0,77 |
+
+El orden es correcto en las tres cubetas: el lado contra el sesgo pierde casi el
+doble que el lado a favor. Pero **las tres siguen negativas**: filtrar mejora
+−0,152 → −0,141 y PF 0,75 → 0,77, no arregla la falta de ventaja del 5m. La
+diferencia a favor/contra no es significativa con esta muestra (t ≈ 1,0).
+Además el backtest ya aplicaba el veto de 1h (`bias_1h`), así que solo el 8 % de
+las señales caían en "contra": el margen de mejora era pequeño de entrada.
+
+Conclusión: el contexto sirve para **elegir lado y leer el mercado**, no como
+filtro salvador. Se queda en `shadow` hasta que haya una versión de la estrategia
+cuya ventaja bruta supere el coste.
+
+## Estadísticas reales (`stats57.py`)
+
+`live.json` guarda lo que el bot cree; el exchange guarda lo que pasó. Para
+contar operaciones se usa el exchange:
+
+```bash
+python stats57.py --since 2026-12-05                 # resumen + tabla
+python stats57.py --since 2026-12-05 --csv state/operaciones.csv
+python stats57.py --all                              # incluye pruebas, para auditar
+```
+
+- Una **operación** = un ciclo de posición: abre cuando el tamaño pasa de 0 y
+  cierra cuando vuelve a 0. Los parciales van dentro de su operación.
+- Suma `realizedPnl` y comisiones de `/fapi/v1/userTrades`, no estimaciones.
+- Excluye por defecto: `reason=test`, operaciones de menos de 0,005 BTC (pruebas
+  manuales y BOT55 en la cuenta compartida) y ciclos one-way (BOT57 solo opera en
+  hedge).
+- `testnet57._record` ahora reemplaza su estimación por los fills reales de la
+  orden de cierre, así que las operaciones nuevas se anotan con el PnL del
+  exchange.
+
+Primera medición (12-05 → 12-10): 54 operaciones, 31 positivas (+54,60) y 23
+negativas (−30,31), neto +24,29 tras 16,49 de comisiones. El bruto sale de 10
+operaciones de +2 USDT o más.
+
+## Colector de liquidaciones (radar, no estrategia)
+
+`colector57.py` escucha las liquidaciones **ejecutadas** del mercado y las guarda.
+No usa llaves, no envía órdenes y no cambia el motor de BOT57: es el radar que
+dice cuándo el mercado está atravesando una cascada.
+
+```bash
+python colector57.py --minutes 3                      # prueba
+python colector57.py --venue okx                      # indefinido
+python colector57.py --stats --horas 24               # resumen sin red
+```
+
+- **Fuente por defecto: OKX** (`liquidation-orders`, SWAP). Desde esta red el
+  WebSocket de Binance conecta pero **no entrega ni un evento** (ni siquiera
+  `btcusdt@aggTrade`), mientras el REST de Binance responde 200. El feed de
+  Binance queda como opción (`--venue binance|both`), no como base.
+- **Normalización**: OKX manda `sz` en contratos → `qty = sz × ctVal`
+  (`state/okx_instruments.json`, refresco 7 días). `posSide=long` → fila
+  `side=SELL` (se liquidó un long). Símbolos unificados a `BTCUSDT`.
+- **Guardado**: `state/liquidaciones.db`, tabla `liquidaciones`, PK sha1 de
+  (venue, instId, ts, lado, precio, tamaño) e `insert or ignore`: reconectar no
+  duplica. WAL, `busy_timeout` 30 s, commit ≤2 s.
+- **Rollup de 60 s**: conteo, USD y reparto longs/shorts por símbolo. Si la
+  ventana supera `--alert-usd` (3 M por defecto) y `--alert-n` órdenes, manda
+  alerta por Telegram cuando hay `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`.
+- **Medido el 2026-12-10, 3 minutos**: 78 liquidaciones, 0,32 M USD, BTC 136 k
+  (6 % longs), SOL 70 k, XAU 24 k. Entre los símbolos aparecen perps de acciones
+  (`SOXLUSDT`, `SNDKUSDT`) y de private companies (`ANTHROPICUSDT`): el mismo
+  radar sirve para "avanciones" sin cambiar una línea.
+- **Arranque cómodo**: `Colector 57.vbs` lo lanza sin consola y escribe en
+  `state/colector57.log`.
+
+Lo que **no** hace: no entra, no cubre, no sincroniza con las señales del bot.
+Primero se junta histórico propio (2–4 semanas) y solo después se decide si el
+conteo de cascadas filtra entradas; el backtest de 12 meses ya mostró que el OI
+agregado no detecta cascadas (12 eventos a −20 % en un año).
+
+## Colector en el VPS (paquete listo)
+
+Destino final es el VPS de Hostinger, para juntar 2–4 semanas sin depender de
+este PC. El paquete está hecho: `colector57-vps.tar.gz` (raíz de BOT57) con
+`colector57.py`, `install.sh`, `colector57.service`, `README-VPS.md` y
+`.env.example`.
+
+```bash
+# en el VPS, tras subir el tar.gz por SFTP
+cd /root && tar xzf colector57-vps.tar.gz && cd colector57-deploy
+sudo bash install.sh          # /opt/colector57 + venv + servicio systemd
+systemctl status colector57
+```
+
+Desde este PC los puertos 22, 2222, 65002 y 10022 del VPS dan timeout: hay que
+abrir el 22 en el firewall de hPanel antes de poder entrar. Mientras tanto el
+colector corre aquí con `Colector 57.vbs`, y su base se puede fusionar con la
+del VPS sin duplicar filas (PK sha1 + `insert or ignore`).
+
+## Cierre manual del 2026-12-10
+
+El bucle murió la noche del 9 con un SHORT llenado y **sin stop ni TP en el
+exchange** (el `manage()` solo protege lo que está en `state/live.json`, y el
+fill ocurrió con el proceso caído). Se cerró a mercado a 47.645,7 desde 49.087,7:
+**+14,42 USDT**, registrado en `trades` con motivo `manual: bucle caido`. El
+registro quedó además en `stale_pending`.
+
+Lección: si el proceso se cae entre el fill y la promoción, la posición queda
+desnuda. Al arrancar conviene mirar `--check` antes de fiarse del estado.
+
+

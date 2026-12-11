@@ -50,5 +50,18 @@
   },
   "fee_pct": 0.05,
   "slippage_pct": 0.02,
+  "venue_align": true,
+  "venue_align_ttl": 10,
+  "mtf": {
+    "enabled": true,
+    "mode": "shadow",
+    "cache_seconds": 30,
+    "bars": 300,
+    "bias_threshold": 0.25,
+    "tfs": {"1m": 0.5, "15m": 1.0, "1h": 1.5, "4h": 2.0, "1d": 2.5},
+    "rules": {"ema_fast": 20, "ema_slow": 50, "ema_trend": 200, "adx_n": 14,
+              "adx_trend": 25.0, "adx_flat": 20.0, "slope_lookback": 10,
+              "min_slope_pct": 0.05}
+  },
   "loop_seconds": 15
 }

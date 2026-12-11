@@ -81,6 +81,25 @@ def load(months: list[str], interval: str = "5m") -> dict:
                 t = dt.datetime.strptime(p[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=dt.timezone.utc)
                 oi_ts.append(int(t.timestamp() * 1000))
                 oi_val.append(float(p[3]))
+    fu = []
+    for f in sorted(glob.glob(str(ROOT / "data" / "funding" / "*.csv"))):
+        with open(f, encoding="utf-8") as fh:
+            head = fh.readline().rstrip("\n").split(",")
+            if head and head[0].lstrip("-").isdigit():
+                fh.seek(0)
+                ti, ri = 0, len(head) - 1
+            else:
+                low = [h.lower() for h in head]
+                ti = next((i for i, h in enumerate(low) if "time" in h), 0)
+                ri = next((i for i, h in enumerate(low) if "rate" in h), len(head) - 1)
+            for line in fh:
+                q = line.rstrip("\n").split(",")
+                if len(q) <= max(ti, ri):
+                    continue
+                try:
+                    fu.append((int(float(q[ti])), float(q[ri])))
+                except ValueError:
+                    continue
     order = np.argsort(np.array(ts))
     d = {
         "ts": np.array(ts, dtype=np.int64)[order],
@@ -101,6 +120,14 @@ def load(months: list[str], interval: str = "5m") -> dict:
             d["oi"][i] = last
         else:
             last = d["oi"][i]
+    if fu:
+        fu.sort()
+        fts = np.array([x[0] for x in fu], dtype=np.int64)
+        fvl = np.array([x[1] for x in fu])
+        posf = np.searchsorted(fts, d["ts"], side="right") - 1
+        d["funding"] = np.where(posf >= 0, fvl[np.clip(posf, 0, len(fvl) - 1)], np.nan)
+    else:
+        d["funding"] = np.full(len(d["ts"]), np.nan)
     return d
 
 
@@ -109,7 +136,8 @@ class Mapa:
     """Reproduce liqmap.build as-of cada vela, con ventana y semivida."""
 
     def __init__(self, d: dict, window: int = 500, half_life_h: float = 12.0,
-                 attrib: str = "color", min_imb: float = 0.0, weight_imb: bool = False):
+                 attrib: str = "color", min_imb: float = 0.0, weight_imb: bool = False,
+                 ghosts: str = "ignore"):
         """attrib: "color" = lado por el signo de la vela (lo que hace el bot hoy);
         "taker" = lado por el desequilibrio del volumen agresivo de esa vela."""
         self.d = d
@@ -124,17 +152,23 @@ class Mapa:
         ret[1:] = np.diff(d["close"]) / d["close"][:-1]
         vol = np.where(d["vol"] > 0, d["vol"], np.nan)
         self.imb = np.nan_to_num((2 * d["taker_buy"] - d["vol"]) / vol)
-        self.doi = np.where(di > 0, di, 0.0)
+        # ghosts: "ignore" = solo deltas positivos (liqmap.build actual);
+        # "subtract" = los deltas negativos restan en su mismo cubo (cierre/liquidacion);
+        # "expireNN" = positivos, pero descartando entradas de mas de NN horas.
+        self.ghosts = ghosts
+        self.age_limit_h = float(ghosts.split(":", 1)[1]) if ghosts.startswith("expire") else 0.0
+        self.doi = di.copy() if ghosts == "subtract" else np.where(di > 0, di, 0.0)
+        self._nz = self.doi != 0
         self.ret = ret
         self.entry = d["close"]
         if attrib == "taker":
             self.side = np.where(self.imb > 0, 1, -1)
             self.wmult = (0.5 + np.abs(self.imb)) if weight_imb else np.ones(n)
-            self.valid = (np.abs(self.imb) >= min_imb) & (self.doi > 0)
+            self.valid = (np.abs(self.imb) >= min_imb) & self._nz
         else:
             self.side = np.where(ret > 0, 1, -1)
             self.wmult = np.ones(n)
-            self.valid = (np.abs(ret) >= 0.0002) & (self.doi > 0)
+            self.valid = (np.abs(ret) >= 0.0002) & self._nz
         self.valid[0] = False
 
     def series_at(self, i: int) -> tuple[dict, np.ndarray] | None:
@@ -145,6 +179,11 @@ class Mapa:
             return None
         price = float(self.d["close"][i])
         age_h = (self.d["ts"][i] - self.d["ts"][js]) / 3_600_000.0
+        if self.age_limit_h:
+            keep_age = age_h <= self.age_limit_h
+            js, age_h = js[keep_age], age_h[keep_age]
+            if len(js) < 40:
+                return None
         w = self.doi[js] * (0.5 ** (age_h / self.hl)) * self.wmult[js]
         ent = self.entry[js]
         side = self.side[js]
@@ -164,6 +203,8 @@ class Mapa:
                     continue
                 idx = k[keep] - GRID[0]
                 acc = np.bincount(idx, weights=w[m][keep], minlength=len(GRID))
+                if self.ghosts == "subtract":
+                    np.clip(acc, 0, None, out=acc)
                 mx = acc.max()
                 out.setdefault(sname, {})[lev] = (acc / mx * 100) if mx > 0 else acc
         return out, GRID
@@ -240,12 +281,28 @@ SLIP_STOP = 0.0005
 def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
         seed: int = 7, use_partial: bool = True, attrib: str = "color",
         min_imb: float = 0.0, weight_imb: bool = False, cooldown_bars: int = 6,
-        half_life_h: float = 12.0, verbose: bool = False) -> dict:
+        half_life_h: float = 12.0, verbose: bool = False, ghosts: str = "ignore",
+        cascade: str = "off", funding_thr: float = 0.0,
+        funding_mode: str = "paying", mtf="none", mtf_mode: str = "off") -> dict:
     mp = Mapa(d, window=int(c.get("range_lookback", 96)) * 5, half_life_h=half_life_h,
-              attrib=attrib, min_imb=min_imb, weight_imb=weight_imb)
+              attrib=attrib, min_imb=min_imb, weight_imb=weight_imb, ghosts=ghosts)
     rnd = random.Random(seed)
     n = len(d["ts"])
     trades = []
+    # --- guardia de cascada: caida brusca de OI agregado -> ventana de veto
+    lb = int(c.get("cascade_lookback_bars", 12))
+    win = int(c.get("cascade_cooldown_bars", 24))
+    drop = float(c.get("cascade_oi_drop_pct", 20.0)) / 100.0
+    blocked = np.zeros(n, dtype=bool)
+    events = 0
+    if cascade != "off" and n > lb + 1:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            shock = np.zeros(n)
+            shock[lb:] = (d["oi"][lb:] - d["oi"][:-lb]) / np.abs(d["oi"][:-lb])
+        ev = np.flatnonzero(np.nan_to_num(shock, nan=0.0) <= -drop)
+        events = int(ev.size)
+        for e in ev:
+            blocked[e:e + win] = True
     fills_by_pool: dict = {}
     cooldown = {"LONG": None, "SHORT": None}
     per_day: dict = {}
@@ -265,9 +322,22 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
             i += 1
             continue
         bias = bias_1h(d, i)
+        if cascade == "veto" and blocked[i]:
+            i += 1
+            continue
         for side, name in ((1, "LONG"), (-1, "SHORT")):
             if bias and bias != side:
                 continue
+            msc = mtf.score(i, int(d["ts"][i])) if mtf is not None and mtf != "none" else 0.0
+            if mtf_mode == "enforce" and mtf not in (None, "none") and abs(msc) >= mtf.thr:
+                if side != (1 if msc > 0 else -1):
+                    continue
+            if funding_thr > 0:
+                fv = float(d["funding"][i])
+                if np.isfinite(fv) and abs(fv) * 100 > funding_thr:
+                    same = (fv > 0) == (side == 1)   # True = este lado paga el funding
+                    if (funding_mode == "paying" and not same) or (funding_mode == "receiving" and same):
+                        continue
             if cooldown[name] is not None and i - cooldown[name] < cooldown_bars:
                 continue
             if per_day.get(day, 0) >= int(c["max_trades_day"]):
@@ -284,6 +354,8 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
                 cand, entry, stop, target, zone = None, None, None, None, None
                 for z in zs:
                     if z.get("buckets", 0) < c["min_zone_buckets"] or z.get("score", 0) < c["min_zone_score"]:
+                        continue
+                    if int(z.get("tiers", 1)) < int(c.get("min_zone_tiers", 1)):
                         continue
                     lvl = float(z["to"]) if side == 1 else float(z["from"])
                     dist = (price - lvl) / price if side == 1 else (lvl - price) / price
@@ -329,6 +401,8 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
                                    c["max_notional_per_side"])
                     risk_usd = notional * risk / lvl
                     fric = (FEE_MAKER * 2 + FEE_TAKER + SLIP_STOP)
+                    if cascade == "veto_cost" and blocked[i]:
+                        fric *= float(c.get("cascade_cost_mult", 3.0))
                     if notional * fric / risk_usd > c["max_cost_r"]:
                         continue
                     entry, stop, target, zone = lvl, st, tgt, z
@@ -416,12 +490,12 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
                     mk[h] = (float(d["close"][kk]) - entry) * side / entry * 10_000
             trades.append({"mk": mk, "side": name, "entry": entry, "stop": stop, "target": target,
                            "r": r, "reason": reason, "ts": int(d["ts"][fill]),
-                           "bars": k - fill, "rr": (target - entry) * side / risk})
+                           "bars": k - fill, "rr": (target - entry) * side / risk, "mtf": msc})
             i = k + 1 if reason != "timeout" else fill + 1
             break
         else:
             i += 1
-    return {"trades": trades}
+    return {"trades": trades, "cascade_events": events, "funding_thr": funding_thr}
 
 
 def markouts(trades: list[dict]) -> dict:
@@ -436,6 +510,81 @@ def markouts(trades: list[dict]) -> dict:
         out[h] = {"n": len(vals), "mean_bp": round(mu, 2), "median_bp": round(statistics.median(vals), 2),
                   "t": round(mu / (sd / math.sqrt(len(vals))), 2)}
     return out
+
+
+def _tf_bars(d: dict, minutes: int):
+    """Agrupa las velas base en barras de `minutes` (as-of: solo OHLC agregado)."""
+    step = minutes * 60_000
+    starts: list[int] = []
+    o: list[float] = []
+    h: list[float] = []
+    l: list[float] = []
+    c: list[float] = []
+    for i in range(len(d["ts"])):
+        b = int(d["ts"][i] // step) * step
+        if not starts or starts[-1] != b:
+            starts.append(b)
+            o.append(float(d["open"][i]))
+            h.append(float(d["high"][i]))
+            l.append(float(d["low"][i]))
+            c.append(float(d["close"][i]))
+        else:
+            h[-1] = max(h[-1], float(d["high"][i]))
+            l[-1] = min(l[-1], float(d["low"][i]))
+            c[-1] = float(d["close"][i])
+    return starts, o, h, l, c
+
+
+class MTF:
+    """Contexto multi-temporal del backtest, con el mismo clasificador que el live.
+
+    Usa solo la última barra CERRADA de cada temporalidad en el instante i, y
+    cachea el estado por barra: el coste no depende del número de señales.
+    """
+
+    TF_MIN = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440}
+
+    def __init__(self, d: dict, c: dict, base_minutes: int = 5, window: int = 300):
+        sys.path.insert(0, str(BOT))
+        import bot57  # noqa: E402
+        self.bot57 = bot57
+        cc = dict(c.get("mtf") or {})
+        self.tfs = cc.get("tfs") or {"1m": 0.5, "15m": 1.0, "1h": 1.5, "4h": 2.0, "1d": 2.5}
+        self.rules = cc.get("rules") or {}
+        self.thr = float(cc.get("bias_threshold", 0.25))
+        self.window = window
+        self.bars = {}
+        for tf, w in self.tfs.items():
+            minutes = self.TF_MIN.get(tf)
+            if not minutes or minutes < base_minutes:   # 1m no existe en datos de 5m
+                continue
+            self.bars[tf] = (_tf_bars(d, minutes), minutes, float(w))
+        self.cache: dict[str, dict] = {tf: {} for tf in self.bars}
+
+    def _state(self, tf: str, j: int) -> tuple[int, float]:
+        hit = self.cache[tf].get(j)
+        if hit is not None:
+            return hit
+        (starts, o, h, l, c), _m, _w = self.bars[tf]
+        lo = max(0, j - self.window + 1)
+        ks = [[starts[k], o[k], h[k], l[k], c[k], 0.0] for k in range(lo, j + 1)]
+        s = self.bot57.tf_state(ks, self.rules)
+        val = (int(s["dir"]), float(s["strength"]))
+        self.cache[tf][j] = val
+        return val
+
+    def score(self, i: int, ts: int) -> float:
+        num = den = 0.0
+        for tf, (bars, minutes, w) in self.bars.items():
+            starts = bars[0]
+            step = minutes * 60_000
+            j = int(np.searchsorted(starts, ts - step, side="right")) - 1
+            if j < 0:
+                continue
+            dirn, strg = self._state(tf, j)
+            num += w * dirn * strg
+            den += w
+        return (num / den) if den else 0.0
 
 
 def stats(trades: list[dict]) -> dict:
@@ -463,16 +612,31 @@ def main() -> int:
     ap.add_argument("--tf", default="5m")
     ap.add_argument("--min-imb", type=float, default=0.0)
     ap.add_argument("--weight-imb", action="store_true")
+    ap.add_argument("--ghosts", default="ignore",
+                    choices=["ignore", "subtract", "expire:24", "expire:36"])
+    ap.add_argument("--cascade", default="off", choices=["off", "veto", "veto_cost"])
+    ap.add_argument("--cascade-drop", type=float, default=0.0,
+                    help="%% de caida de OI para marcar cascada (0 = el del config, 20)")
+    ap.add_argument("--funding-thr", type=float, default=0.0,
+                    help="veto si |funding| > thr %% (0 = off)")
+    ap.add_argument("--funding-mode", default="paying", choices=["paying", "receiving"],
+                    help="paying: solo operar cuando el funding lo paga tu lado · receiving: solo cuando lo cobras")
     ap.add_argument("--config", default=str(BOT / "config.json"))
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--no-partial", action="store_true")
     ap.add_argument("--max-hold", type=int, default=288)
+    ap.add_argument("--mtf", default="off", choices=["off", "shadow", "enforce"],
+                    help="contexto multi-temporal: off = ignorar · shadow = medir · enforce = filtrar el lado")
+    ap.add_argument("--mtf-thr", type=float, default=0.0,
+                    help="umbral de |score| para considerar sesgo (0 = el del config, 0.25)")
     ap.add_argument("--show", type=int, default=0)
     args = ap.parse_args()
     global FEE_MAKER, FEE_TAKER, SLIP_STOP
     if args.no_costs:
         FEE_MAKER = FEE_TAKER = SLIP_STOP = 0.0
     c = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    if args.cascade_drop > 0:
+        c["cascade_oi_drop_pct"] = args.cascade_drop
     c.setdefault("stop_buffer_pct", 0.08)
     c.setdefault("min_stop_pct", 0.5)
     c.setdefault("max_stop_pct", 1.2)
@@ -500,12 +664,34 @@ def main() -> int:
           f"{dt.datetime.utcfromtimestamp(d['ts'][-1]/1000):%Y-%m-%d}")
     res = run(d, c, control=args.control, max_hold_bars=args.max_hold,
               use_partial=not args.no_partial, attrib=args.attrib,
-              min_imb=args.min_imb, weight_imb=args.weight_imb)
+              min_imb=args.min_imb, weight_imb=args.weight_imb, ghosts=args.ghosts,
+              cascade=args.cascade, funding_thr=args.funding_thr,
+              funding_mode=args.funding_mode,
+              mtf=(MTF(d, c) if args.mtf != "off" else "none"),
+              mtf_mode=("enforce" if args.mtf == "enforce" else "shadow"))
+    if args.mtf != "off":
+        thr = args.mtf_thr if args.mtf_thr > 0 else float((c.get("mtf") or {}).get("bias_threshold", 0.25))
+        buckets: dict[str, list[dict]] = {"a favor": [], "contra": [], "lateral": []}
+        for t in res["trades"]:
+            sc = float(t.get("mtf") or 0.0)
+            side = 1 if t["side"] == "LONG" else -1
+            key = "lateral" if abs(sc) < thr else ("a favor" if sc * side > 0 else "contra")
+            buckets[key].append(t)
+        print(f"— contexto MTF (umbral {thr}) — 1m no existe en datos de 5m; 15m/1h/4h/1d")
+        for k, tsx in buckets.items():
+            s2 = stats(tsx)
+            if not s2.get("n"):
+                print(f"  {k:8} n=0")
+                continue
+            print(f"  {k:8} n={s2['n']:4} acierto {s2['win%']:.1f}% · R medio {s2['avgR']:+.3f} "
+                  f"· PF {s2['pf']:.2f} · L/S {s2['sides']['LONG']}/{s2['sides']['SHORT']}")
     if args.show:
         for t in res["trades"][:args.show]:
             print(f"  {dt.datetime.utcfromtimestamp(t['ts']/1000):%m-%d %H:%M} {t['side']:5} "
                   f"entry {t['entry']:.0f} stop {t['stop']:.0f} target {t['target']:.0f} "
                   f"rr {t['rr']:.2f} -> {t['r']:+.2f}R ({t['reason']}, {t['bars']} velas)")
+    if args.cascade != "off" or args.funding_thr > 0:
+        print(f"cascadas detectadas: {res.get('cascade_events')} · funding_thr={args.funding_thr} ({args.funding_mode})")
     st = stats(res["trades"])
     print(f"control={args.control} · {json.dumps(st, ensure_ascii=False)}")
     if len(args.months) > 1:

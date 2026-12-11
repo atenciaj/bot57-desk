@@ -259,6 +259,42 @@ def algo_exists(aid) -> bool:
         return False
 
 
+def sweep_orphans(st: dict) -> None:
+    """Al arrancar, cancela stops/TP/límites que el estado no reconoce.
+
+    Un stop huérfano de un fill anterior no solo ocupa margen: cuando dispara,
+    cierra una posición abierta a un nivel que no le corresponde.
+    """
+    keep: set[int] = set()
+    for p in list((st.get("positions") or {}).values()) + list((st.get("pending") or {}).values()):
+        for k in ("stop_id", "tp_id", "tp_order_id", "order_id"):
+            if p.get(k):
+                keep.add(int(p[k]))
+    try:
+        algos = signed("GET", "/fapi/v1/openAlgoOrders", {}) or []
+    except Exception as exc:
+        print("sweep algo aviso:", str(exc)[:120])
+        algos = []
+    for a in algos:
+        aid = int(a.get("algoId") or 0)
+        if aid and aid not in keep:
+            algo_cancel(aid)
+            print(f"Huerfano algo cancelado {aid} trig={a.get('triggerPrice')} qty={a.get('quantity')}")
+    try:
+        orders = signed("GET", "/fapi/v1/openOrders", {}) or []
+    except Exception as exc:
+        print("sweep orders aviso:", str(exc)[:120])
+        orders = []
+    for o in orders:
+        oid = int(o.get("orderId") or 0)
+        if oid and oid not in keep:
+            try:
+                signed("DELETE", "/fapi/v1/order", {"symbol": o.get("symbol"), "orderId": oid})
+                print(f"Huerfana order cancelada {oid} {o.get('side')} {o.get('type')} {o.get('price')}")
+            except Exception as exc:
+                print(f"huerfana order {oid} no cancelada:", str(exc)[:100])
+
+
 def heartbeat(loop: bool = True, extra: dict | None = None) -> None:
     """Prueba de vida del bucle: si el ts se queda viejo, el proceso murió."""
     try:
@@ -346,10 +382,28 @@ def _record(st: dict, side_name: str, p: dict, exit_px: float, qty: float, reaso
         except Exception:
             pass
     pnl = (exit_px - entry) * qty * side
+    # El cierre por software usa el precio de marca como referencia; el número
+    # que cuenta es el del exchange. Si hay orderId, se reemplaza por los fills
+    # reales (precio medio y realizedPnl neto de comisiones).
+    oid = int((order or {}).get("orderId") or 0)
+    if oid:
+        try:
+            fills = signed("GET", "/fapi/v1/userTrades",
+                           {"symbol": p.get("symbol", "BTCUSDT"), "orderId": oid, "limit": 100}) or []
+            if fills:
+                q = sum(float(f.get("qty") or 0) for f in fills)
+                if q > 0:
+                    exit_px = sum(float(f.get("price") or 0) * float(f.get("qty") or 0)
+                                  for f in fills) / q
+                pnl = (sum(float(f.get("realizedPnl") or 0) for f in fills)
+                       - sum(float(f.get("commission") or 0) for f in fills))
+        except Exception:
+            pass
     st.setdefault("trades", []).append({
         "ts": int(time.time() * 1000), "exit_ts": int(time.time() * 1000),
         "symbol": p.get("symbol", "BTCUSDT"), "side": side, "entry": entry,
-        "exit": exit_px, "qty": qty, "pnl": round(pnl, 4), "reason": reason,
+        "exit": round(exit_px, 4), "qty": qty, "pnl": round(pnl, 4), "reason": reason,
+        "order_id": oid or None,
     })
     st["trades"] = st["trades"][-200:]
 
@@ -420,10 +474,28 @@ def _protect(name: str, p: dict, pos: dict, f: dict, opened_ts: int | None = Non
     entry = float(pos.get("entryPrice") or p.get("entry"))
     amt = abs(float(pos["positionAmt"]))
     stop, target = _levels(p, entry)
-    stop_place(name, p, f, amt, stop, c)
-    tp_place(name, p, f, amt, c)
+    # Idempotente: si ya hay stop/TP vivos no se duplican. Un segundo cierre del
+    # mismo lado se rechaza con -2022 "ReduceOnly Order is rejected".
+    if not (p.get("stop_id") and algo_exists(p["stop_id"])):
+        stop_place(name, p, f, amt, stop, c)
+    if not tp_alive(p):
+        tp_place(name, p, f, amt, c)
     p.update({"qty": amt, "entry": entry, "stop": stop, "target": target,
               "partial": False, "opened_ts": int(opened_ts or time.time() * 1000)})
+
+
+def _drop_protection(p: dict) -> None:
+    """Cancela stop/TP propios antes de aplanar: si no, el stop queda huérfano
+    y más tarde cierra una posición que no le corresponde."""
+    try:
+        algo_cancel(p.get("stop_id"))
+    except Exception:
+        pass
+    p.pop("stop_id", None)
+    try:
+        tp_cancel(p)
+    except Exception:
+        pass
 
 
 def open_signal(sig: dict, c: dict) -> dict:
@@ -486,6 +558,7 @@ def _promote(st: dict, name: str, o: dict | None = None) -> bool:
         _protect(name, p, pos, f, fill_ts)
     except Exception as exc:
         print("fill sin stop/tp, cerrando:", exc)
+        _drop_protection(p)
         try:
             _close(p["symbol"], name, abs(float(pos["positionAmt"])), f)
         except Exception:
@@ -504,6 +577,30 @@ def _promote(st: dict, name: str, o: dict | None = None) -> bool:
     print(f"FILL {name} entry={p['entry']} stop={p['stop']} target={p['target']} ts={p.get('opened_ts')}")
     return True
 
+
+
+def _retire_filled(st: dict, name: str, p: dict, o: dict) -> bool:
+    """Un LIMIT puede llenarse y cerrarse antes de que manage() lo proteja.
+
+    Si el exchange reporta FILLED y la cuenta está plana, el registro no se
+    puede promover y jamás se retira: queda bloqueando ese lado para siempre.
+    Aquí se reconstruye el cierre desde userTrades y se archiva en stale_pending.
+    """
+    fill_ts = int(o.get("updateTime") or o.get("time") or 0)
+    _drop_protection(p)
+    if fill_ts:
+        p["opened_ts"] = fill_ts
+        try:
+            _record_external(st, name, p)
+        except Exception as exc:
+            print("retire aviso record:", str(exc)[:120])
+    st.setdefault("stale_pending", []).append(dict(
+        p, closed_reason="orden FILLED en el exchange y cuenta plana; registro retirado en manage()",
+        closed_ts=int(time.time() * 1000)))
+    st["stale_pending"] = st["stale_pending"][-20:]
+    st["pending"].pop(name, None)
+    print(f"RETIRADO {name}: FILLED sin posición; registro a stale_pending")
+    return True
 
 
 def _cancel_pending(st: dict, name: str, reason: str) -> bool:
@@ -577,8 +674,8 @@ def manage() -> None:
             continue
         status = o.get("status")
         if status == "FILLED":
-            if _promote(st, name, o):
-                changed = True
+            if not _promote(st, name, o) and not position(name, p["symbol"]):
+                changed = _retire_filled(st, name, p, o) or changed
         elif status == "PARTIALLY_FILLED" and float(o.get("executedQty") or 0) > 0:
             # Si entró parcial, se cancela el resto y se protege lo ejecutado.
             try:
@@ -587,6 +684,8 @@ def manage() -> None:
                 pass
             if _promote(st, name, o):
                 changed = True
+            elif not position(name, p["symbol"]):
+                changed = _retire_filled(st, name, p, o) or changed
         elif status in ("CANCELED", "EXPIRED", "REJECTED"):
             st["pending"].pop(name, None)
             changed = True
@@ -619,6 +718,7 @@ def manage() -> None:
                 print(f"STOP repuesto {name} {p['stop_id']}")
             except Exception as exc:
                 print("stop perdido y no se pudo reponer:", exc)
+                _drop_protection(p)
                 try:
                     _close(p["symbol"], name, abs(float(pos["positionAmt"])), f)
                 except Exception:
@@ -766,6 +866,10 @@ def main() -> int:
     PIDFILE.write_text(str(os.getpid()), encoding="utf-8")
     print(f"ARRANQUE pid={os.getpid()} tp_mode={c.get('tp_mode')} "
           f"tp_working={c.get('tp_working_type')} stop_working={c.get('stop_working_type')}")
+    try:
+        sweep_orphans(load_state())
+    except Exception as exc:
+        print("sweep aviso:", str(exc)[:150])
     heartbeat(extra={"tp_mode": c.get("tp_mode")})
     try:
         while True:
@@ -793,6 +897,7 @@ def main() -> int:
                     print("sin setup", bar_ts)
                 st = load_state()
                 st["range"] = snap.get("range")
+                st["mtf"] = snap.get("mtf")
                 st["last_bar"] = bar_ts
                 save_state(st)
                 heartbeat(extra={"positions": len(st.get("positions") or {}),

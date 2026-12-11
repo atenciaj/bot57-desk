@@ -13,6 +13,16 @@ state/
 *.pid
 *.json.tmp
 
+# Datos descargados para backtest (133 MB de velas y OI)
+**/backtest/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Artefactos generados
+*.pdf
+*.tar.gz
+
 # Python
 __pycache__/
 **/__pycache__/

@@ -156,7 +156,78 @@ Lectura:
   2021 y 2024 restan. Con 1 operación al mes en un solo par, validar esto pidiendo
   más años es inviable: hay que ampliar a más símbolos.
 
+## Quinta prueba: niveles fantasma y confluencia de tiers (2026-12-09)
+
+Dos objeciones al mapa que salieron de la investigación pública (2026) y que se
+pueden probar con los mismos datos: (a) los niveles **fantasma** —`liqmap.build`
+ignora los deltas negativos de OI, así que un nivel del que ya salió el dinero
+sigue computando hasta que la semivida lo diluye—, y (b) la **confluencia de
+tiers** (100×/50×/25× en el mismo cubo), que en la literatura de 2026 predice la
+propagación de una cascada mejor que un solo bucket.
+
+Base de esta corrida: 949 operaciones, no 771, porque el `config.json` actual
+reparte los objetivos con `target_tiers: [100, 50, 25]` y `target_max_distance_pct:
+3.5` (el reparto que se reconcilió con el live después de escribir la tabla de
+arriba). Se compara todo contra esa base, no contra la de diciembre.
+
+| Variante | n | R medio | PF | Δ R medio |
+|---|---:|---:|---:|---:|
+| Base (`--ghosts ignore`, config actual) | 949 | −0,152 | 0,75 | — |
+| Deltas negativos restan en su cubo (`--ghosts subtract`) | 657 | −0,147 | 0,75 | **+0,005** |
+| Caducidad dura 24 h (`--ghosts expire:24`) | 913 | −0,146 | 0,76 | **+0,006** |
+| Caducidad dura 36 h (`--ghosts expire:36`) | 942 | −0,147 | 0,76 | **+0,006** |
+| `min_zone_tiers: 2` (confluencia obligatoria) | 573 | −0,170 | 0,72 | **−0,019** |
+
+Lectura:
+
+- **Los fantasmas son un defecto real de código con efecto nulo en el resultado.**
+  Corregirlos quita un 31 % de las operaciones (el mapa se queda sin niveles que
+  ya no existen, que es lo correcto) y mejora 5 milésimas de R. No es la causa de
+  la pérdida: la causa sigue siendo la fricción.
+- **La confluencia de tiers no se sostiene en nuestros datos.** Exigir dos tiers
+  en el mismo cubo quita el 40 % de las señales y empeora el R medio de −0,152 a
+  −0,170. El knob `min_zone_tiers` existe y se queda en 1.
+- Ninguna de las dos variantes se acerca a cruzar el cero. Se implementan porque
+  son gratis de re-probar (`--ghosts`, `min_zone_tiers`), no porque prometan.
+
+## Sexta prueba: guardia de cascada y funding como contexto (2026-12-10)
+
+Dos ideas más de la investigación, ambas ya implementadas en el harness
+(`--cascade`, `--funding-thr/--funding-mode`, `fetch_funding.py`):
+
+- **Guardia de cascada**: si el OI agregado cae ≥20 % en 60 min (12 velas de 5m),
+  no abrir posiciones nuevas durante 2 h. Es la forma barata de proteger el
+  arranque de una liquidación en cadena.
+- **Funding como contexto**: el histórico de `fapi/v1/fundingRate` se descarga de
+  Binance Vision (`fetch_funding.py`, 1.095 puntos en 12 meses). Se prueba vetar
+  según si el funding lo paga tu lado (`paying`) o lo cobras (`receiving`).
+
+| Variante | n | R medio | PF |
+|---|---:|---:|---:|
+| Base | 949 | −0,152 | 0,75 |
+| Cascada −20 % OI/60 min · veto 2 h | 948 | −0,151 | 0,75 |
+| Cascada −10 % OI/60 min · veto 2 h | 948 | −0,149 | 0,76 |
+| Funding `paying` ≥ 0,003 % | 771 | −0,146 | 0,76 |
+| Funding `paying` ≥ 0,006 % | 888 | **−0,136** | **0,77** |
+| Funding `receiving` ≥ 0,004 % | 789 | −0,161 | 0,74 |
+| Funding `receiving` ≥ 0,006 % | 847 | −0,178 | 0,71 |
+
+Lectura:
+
+- **La guardia de cascada casi nunca dispara**: 12 eventos a −20 % y 13 a −10 %
+  en un año. El OI agregado de BTC no se derrumba 20 % en una hora ni en los días
+  malos; el umbral correcto para detectar una cascada no está en el OI, está en
+  las **liquidaciones ejecutadas**. Por eso el detector real es `colector57.py`
+  (feed `forceOrder`/`liquidation-orders`), no esta regla.
+- **El funding de 2026 está pinzado**: mediana 0,0037 % por 8 h, máximo 0,0100 %
+  (≈4 % anualizado), mínimo −0,0152 %. Los flujos de cash-and-carry lo comprimen,
+  así que no queda margen para un umbral "extremo". La única variante que mejora
+  es `paying` (operar solo cuando el funding lo paga tu lado): −0,136 vs −0,152,
+  +0,016R con 60 operaciones menos. Sigue siendo negativo y con t≈0: es un
+  candidato a `shadow`, no una regla.
+
 ## Qué queda demostrado
+
 
 | Hipótesis | Signo | Magnitud | ¿Paga 14 pb? |
 |---|---|---|---|
@@ -176,4 +247,12 @@ python backtest/backtest57.py --months 2025-12 2026-11
 python backtest/diag57.py                                  # costes vs señal
 python backtest/sweep57.py                                 # rejilla de sensibilidad
 python backtest/attrib57.py                                # color de vela vs taker
+python backtest/backtest57.py --months 2025-12 2026-11 --ghosts subtract     # deltas negativos
+python backtest/backtest57.py --months 2025-12 2026-11 --ghosts expire:24    # caducidad 24 h
+python backtest/backtest57.py --months 2025-12 2026-11 --config backtest/config_tiers2.json  # confluencia ≥2 tiers
+python backtest/fetch_funding.py --months 2025-12 2026-11                     # funding 8 h
+python backtest/backtest57.py --months 2025-12 2026-11 --cascade veto         # guardia de cascada
+python backtest/backtest57.py --months 2025-12 2026-11 --cascade veto --cascade-drop 10
+python backtest/backtest57.py --months 2025-12 2026-11 --funding-thr 0.006 --funding-mode paying
+python backtest/backtest57.py --months 2025-12 2026-11 --funding-thr 0.004 --funding-mode receiving
 ```
