@@ -97,6 +97,16 @@ python BOTS/BOT57/testnet57.py --loop 15
 python DESK/serve.py --port 8766              # http://127.0.0.1:8766
 ```
 
+O doble clic en **`Abrir BOT DESK.vbs`** (raíz del repo): arranca el panel sin
+ventana de consola, espera a que responda y abre el navegador. Es idempotente:
+si el puerto 8766 ya escucha, no duplica procesos.
+
+El DESK resuelve dónde está el bot en este orden: `../BOT57` (el árbol de
+trabajo, junto al repo) → `BOT57/` dentro del repo → `BOTS/BOT57/` (la copia
+congelada). Así el panel muestra el bot que de verdad está operando y no el
+snapshot del repo. Si solo tienes la copia congelada, el panel arranca igual pero
+avisará de que no hay heartbeat.
+
 Las claves de testnet se crean en <https://demo.binance.com> (Futures → Demo
 Trading) o en el portal antiguo <https://testnet.binancefuture.com>. La cuenta
 debe estar en **modo hedge** (`dualSidePosition=true`); el adaptador se niega a
@@ -107,7 +117,6 @@ operar si no lo está, porque cambiarlo afecta a toda la cuenta.
 - Claves, `.env`, historial de operaciones y estado local (`state/`): ignorados.
 - BOT55 y BOT56 completos. El DESK los muestra vacíos si no están; solo se
   publica `liqmap.py`, que es el modelo compartido.
-- Lanzadores `.vbs` personales: eran rutas absolutas de un PC concreto.
 
 ## Créditos y licencia
 
