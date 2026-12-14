@@ -639,6 +639,27 @@ def liquidity(symbol: str, interval: str = "5m") -> dict:
         return {"ok": False, "error": str(exc)[:160], "zones": []}
 
 
+def hft_data() -> dict:
+    """Último índice HFT 1m (hft57.py) + serie reciente para el overlay."""
+    try:
+        ahora = json.loads((BOT57 / "state" / "hft57.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        ahora = {}
+    serie = []
+    p = BOT57 / "state" / "hft57_scores.jsonl"
+    if p.exists():
+        try:
+            for line in p.read_text(encoding="utf-8").splitlines()[-2880:]:
+                try:
+                    d = json.loads(line)
+                    serie.append([int(d["t"]), float(d["score"]), d.get("state")])
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+    return {"ok": bool(ahora.get("ok")), "now": ahora, "series": serie}
+
+
 def heatmap_grid(symbol: str = "BTCUSDT", bars: int = 288, nb: int = 140,
                  tier: str = "all") -> dict:
     """Rejilla tiempo × precio del mapa propio (liqmap) para el heatmap del DESK.
@@ -1449,6 +1470,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(json.dumps(cached(f"heat:{symbol}:{bars}:{tier}", 60,
                                              lambda: heatmap_grid(symbol, bars, tier=tier)),
                                       default=str).encode(), "application/json")
+            elif u.path == "/api/hft":
+                self._send(json.dumps(hft_data(), default=str).encode(), "application/json")
             else:
                 name = "index.html" if u.path in ("/", "") else u.path.lstrip("/")
                 path = ROOT / name

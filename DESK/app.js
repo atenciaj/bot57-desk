@@ -58,6 +58,7 @@ let showLiq = true;
 let HEAT = null;
 let showHeat = false;
 let heatAt = 0;
+let HFT = null;
 let liqTier = 'all';
 let liqUnit = '#';
 let OVER = null;
@@ -150,6 +151,7 @@ function resizeOverlay() {
 function drawOverlay() {
   const el = $('chart'), w = el.clientWidth, h = el.clientHeight;
   octx.clearRect(0, 0, w, h);
+  drawHftBands(w, h);
   drawHeatgrid(w, h);
   drawLiqHeat(w, h);
   drawPlan(w, h);
@@ -574,6 +576,7 @@ async function loadChart(fit = true) {
     resizeOverlay(); drawOverlay(); drawPlanSpark();
     await loadLiquidity();
     if (showHeat) loadHeat(false);
+    loadHft();
     lastLoad = Date.now();
   } catch (e) {
     $('chartNote').textContent = 'error de datos: ' + e.message;
@@ -617,6 +620,46 @@ function xForHeatTime(tsec) {
   if (x2 == null) return x1;
   const f = (tsec - arr[lo].time) / Math.max(1, arr[lo + 1].time - arr[lo].time);
   return x1 + f * (x2 - x1);
+}
+
+function drawHftBands(w, h) {
+  if (!HFT || !HFT.series || !HFT.series.length) return;
+  const right = Math.max(80, w - 58);
+  octx.save();
+  for (let i = 0; i < HFT.series.length; i++) {
+    const p = HFT.series[i];
+    if (!p || p[2] !== 'on') continue;
+    const x1 = xForHeatTime(p[0] / 1000);
+    const x2 = xForHeatTime((p[0] + 60000) / 1000);
+    if (x1 == null || x2 == null) continue;
+    if (x2 < 0 || x1 > right) continue;
+    octx.fillStyle = 'rgba(239,68,68,0.055)';
+    octx.fillRect(Math.min(x1, x2), 0, Math.max(1, Math.abs(x2 - x1)), h);
+  }
+  octx.restore();
+}
+
+async function loadHft() {
+  try {
+    const d = await fetch('/api/hft', {cache: 'no-store'}).then(r => r.json());
+    HFT = d && d.ok ? d : null;
+  } catch (e) { /* se conserva el anterior */ }
+  const chip = $('hftChip');
+  if (chip) {
+    const n = HFT && HFT.now ? HFT.now : null;
+    if (!n || n.score == null) {
+      chip.textContent = 'ALG —';
+      chip.className = 'hftchip';
+    } else {
+      const c = n.comps || {};
+      chip.textContent = `ALG ${Math.round(n.score)} · ${n.state === 'on' ? 'ON' : 'off'}`;
+      chip.title = `Actividad algorítmica 1m: ${n.score}/100 (percentil medio vs misma hora, 14 días)\n` +
+                   `n=${c.n} trades · desequilibrio ${c.imb} · rango ${(c.rng * 100).toFixed(3)}% · vol $${Math.round((c.vol || 0) / 1e6)}M\n` +
+                   `Encendido ≥${n.on} · apagado <${n.off}`;
+      chip.className = 'hftchip' + (n.state === 'on' ? ' on' : '');
+    }
+  }
+  drawOverlay();
 }
 
 function drawHeatgrid(w, h) {

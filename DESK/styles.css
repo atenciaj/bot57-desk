@@ -295,3 +295,5 @@ button{font:inherit}
 .ctl.manshort{color:var(--red);border-color:#4c1d1d;background:#1e0b0b}
 .ctl.manshort:hover{background:#2a0d0d}
 #b57manState{margin-top:5px;font-size:10px;line-height:1.35;color:var(--mut);word-break:break-word}
+.hftchip{margin-left:8px;padding:2px 7px;border-radius:9px;font-size:10.5px;font-weight:700;letter-spacing:.03em;border:1px solid #24313e;color:#8ea0b2;background:#0d141b;white-space:nowrap;cursor:help}
+.hftchip.on{color:#fecaca;border-color:#b91c1c;background:#3b0d0d}
