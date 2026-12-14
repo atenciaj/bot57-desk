@@ -639,6 +639,75 @@ def liquidity(symbol: str, interval: str = "5m") -> dict:
         return {"ok": False, "error": str(exc)[:160], "zones": []}
 
 
+def heatmap_grid(symbol: str = "BTCUSDT", bars: int = 288, nb: int = 140) -> dict:
+    """Rejilla tiempo × precio del mapa propio (liqmap) para el heatmap del DESK.
+
+    Para cada vela de 5 m se reconstruye el mapa como lo vería BOT57 en ese
+    cierre: cada delta positivo de OI se atribuye a largos o cortos según el
+    signo del retorno y se proyecta a su precio de liquidación por
+    apalancamiento, con descuento por recencia (semivida 12 h). Se agrega en
+    cubos de precio fijos de la ventana y se normaliza con un p99 robusto.
+    """
+    if liqmap is None:
+        return {"ok": False, "error": "liqmap no disponible"}
+    try:
+        bars = max(60, min(480, int(bars)))
+        ks = liqmap.klines(symbol, "5m", 500)
+        oi = liqmap.open_interest(symbol, "5m", 500)
+        by_ts = {int(r["timestamp"]): float(r["sumOpenInterestValue"]) for r in oi}
+        levs = tuple(getattr(liqmap, "LEVERAGES", (10, 25, 50, 100)))
+        rows = []
+        for i in range(1, len(ks)):
+            t, tp = int(ks[i][0]), int(ks[i - 1][0])
+            v, vp = by_ts.get(t), by_ts.get(tp)
+            if v is None or vp is None:
+                continue
+            doi = v - vp
+            if doi <= 0:
+                continue
+            ret = float(ks[i][4]) / float(ks[i - 1][4]) - 1
+            if abs(ret) < 0.0002:
+                continue
+            side = "long" if ret > 0 else "short"
+            entry = float(ks[i][4])
+            rows.append((t, doi, [liqmap.project(entry, side, lv) for lv in levs]))
+        times = [int(k[0]) for k in ks]
+        n = len(ks)
+        start = max(0, n - bars)
+        lo = min(float(k[3]) for k in ks[start:])
+        hi = max(float(k[2]) for k in ks[start:])
+        pad = (hi - lo) * 0.12 or hi * 0.01
+        lo -= pad
+        hi += pad
+        step = (hi - lo) / nb
+        heat = []
+        for i in range(start, n):
+            ti_close = times[i] + 300_000
+            col = [0.0] * nb
+            for tj, doi, lis in rows:
+                if tj > times[i]:
+                    break
+                age_h = max(ti_close - tj, 0) / 3_600_000
+                w = doi * (0.5 ** (age_h / 12.0))
+                for liq in lis:
+                    b = int((liq - lo) / step)
+                    if 0 <= b < nb:
+                        col[b] += w
+            heat.append(col)
+        vals = sorted(v for col in heat for v in col if v > 0)
+        ref = vals[int(len(vals) * 0.99)] if vals else 0.0
+        if ref > 0:
+            heat = [[round(min(1.0, v / ref), 3) for v in col] for col in heat]
+        prices = [round(lo + (b + 0.5) * step, 2) for b in range(nb)]
+        return {"ok": True, "symbol": symbol, "interval": "5m",
+                "times": times[start:], "prices": prices, "bins": nb,
+                "lo": round(lo, 2), "hi": round(hi, 2), "heat": heat,
+                "levels": list(levs), "ts": int(time.time() * 1000),
+                "rows": len(rows)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)[:160]}
+
+
 
 def audit_write(action: str, bot: str, ok: bool, detail: str, remote: str) -> None:
     AUDIT.parent.mkdir(parents=True, exist_ok=True)
@@ -1362,6 +1431,12 @@ class Handler(BaseHTTPRequestHandler):
                 interval = q.get("interval", "5m")
                 self._send(json.dumps(cached("liq:" + symbol, 10,
                                              lambda: liquidity(symbol, interval)),
+                                      default=str).encode(), "application/json")
+            elif u.path == "/api/heat":
+                symbol = q.get("symbol", "BTCUSDT")
+                bars = max(60, min(480, int(q.get("bars", 288))))
+                self._send(json.dumps(cached(f"heat:{symbol}:{bars}", 60,
+                                             lambda: heatmap_grid(symbol, bars)),
                                       default=str).encode(), "application/json")
             else:
                 name = "index.html" if u.path in ("/", "") else u.path.lstrip("/")

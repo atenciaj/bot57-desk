@@ -55,6 +55,9 @@ let markersData = [];
 let poolLines = [];
 let LIQ = null;
 let showLiq = true;
+let HEAT = null;
+let showHeat = false;
+let heatAt = 0;
 let liqTier = 'all';
 let liqUnit = '#';
 let OVER = null;
@@ -147,6 +150,7 @@ function resizeOverlay() {
 function drawOverlay() {
   const el = $('chart'), w = el.clientWidth, h = el.clientHeight;
   octx.clearRect(0, 0, w, h);
+  drawHeatgrid(w, h);
   drawLiqHeat(w, h);
   drawPlan(w, h);
   drawPlans57(w, h);
@@ -569,6 +573,7 @@ async function loadChart(fit = true) {
     if (fit) chart.timeScale().fitContent();
     resizeOverlay(); drawOverlay(); drawPlanSpark();
     await loadLiquidity();
+    if (showHeat) loadHeat(false);
     lastLoad = Date.now();
   } catch (e) {
     $('chartNote').textContent = 'error de datos: ' + e.message;
@@ -584,6 +589,80 @@ function liqSeries() {
 function liqLabel(v) {
   if (!LIQ) return fmt(v, 2);
   return liqUnit === '%' ? ((v / LIQ.price - 1) * 100).toFixed(2) + '%' : fmt(v, priceFmt(LIQ.price).precision);
+}
+
+function heatColor(v) {
+  const t = Math.max(0, Math.min(1, v));
+  const hue = 225 - 205 * t;              // azul profundo -> ámbar
+  const light = 34 + 30 * t;
+  const alpha = 0.08 + 0.55 * t;
+  return `hsla(${hue.toFixed(0)}, 90%, ${light.toFixed(0)}%, ${alpha.toFixed(2)})`;
+}
+
+function xForHeatTime(tsec) {
+  // El mapa es de 5 m; el gráfico puede estar en 1 m, 5 m, 15 m... Se interpola
+  // la x entre las dos velas del gráfico que rodean ese instante.
+  const arr = candlesData || [];
+  const n = arr.length;
+  if (!n || tsec < arr[0].time) return null;
+  let lo = 0, hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (arr[mid].time <= tsec) lo = mid; else hi = mid - 1;
+  }
+  const x1 = chart.timeScale().timeToCoordinate(arr[lo].time);
+  if (x1 == null) return null;
+  if (lo >= n - 1) return x1;
+  const x2 = chart.timeScale().timeToCoordinate(arr[lo + 1].time);
+  if (x2 == null) return x1;
+  const f = (tsec - arr[lo].time) / Math.max(1, arr[lo + 1].time - arr[lo].time);
+  return x1 + f * (x2 - x1);
+}
+
+function drawHeatgrid(w, h) {
+  if (!showHeat || !HEAT || !HEAT.ok) return;
+  const ts = chart.timeScale();
+  const right = Math.max(80, w - 58);
+  const nb = HEAT.bins, prices = HEAT.prices, H = HEAT.heat;
+  if (!nb || !H || !H.length) return;
+  const step = prices.length > 1 ? prices[1] - prices[0] : 0;
+  if (!(step > 0)) return;
+  const ys = new Array(nb);
+  for (let b = 0; b < nb; b++) {
+    const y1 = candleSeries.priceToCoordinate(prices[b] - step / 2);
+    const y2 = candleSeries.priceToCoordinate(prices[b] + step / 2);
+    ys[b] = (y1 == null || y2 == null) ? null : [Math.min(y1, y2), Math.abs(y2 - y1)];
+  }
+  let dx = 3;
+  const xa = xForHeatTime(HEAT.times[0] / 1000);
+  const xb = xForHeatTime(HEAT.times[Math.min(HEAT.times.length - 1, 1)] / 1000);
+  if (xa != null && xb != null) dx = Math.max(1, Math.abs(xb - xa));
+  octx.save();
+  for (let c = 0; c < HEAT.times.length; c++) {
+    const x = xForHeatTime(HEAT.times[c] / 1000);
+    if (x == null || x < -dx || x > right + dx) continue;
+    const col = H[c];
+    for (let b = 0; b < nb; b++) {
+      const v = col[b];
+      if (v < 0.05) continue;
+      const yy = ys[b];
+      if (!yy) continue;
+      octx.fillStyle = heatColor(v);
+      octx.fillRect(x - dx / 2, yy[0], Math.max(1, dx), Math.max(1.1, yy[1]));
+    }
+  }
+  octx.restore();
+}
+
+async function loadHeat(force) {
+  if (!showHeat) return;
+  if (!force && HEAT && HEAT.symbol === symbol && Date.now() - heatAt < 60000) return;
+  try {
+    const d = await fetch(`/api/heat?symbol=${symbol}&bars=288`, {cache: 'no-store'}).then(r => r.json());
+    if (!d.ok) throw new Error(d.error || 'sin datos');
+    HEAT = d; heatAt = Date.now();
+  } catch (e) { /* se conserva el heatmap anterior */ }
+  drawOverlay();
 }
 
 function drawLiqHeat(w, h) {
@@ -1659,6 +1738,11 @@ $('liqUnit').onclick = () => {
   liqUnit = liqUnit === '#' ? '%' : '#';
   $('liqUnit').textContent = liqUnit;
   loadLiquidity();
+};
+$('heatToggle').onclick = () => {
+  showHeat = !showHeat;
+  $('heatToggle').classList.toggle('on', showHeat);
+  if (showHeat) loadHeat(true); else drawOverlay();
 };
 $('tplSel').onchange = e => { if (e.target.value) applyTemplate(e.target.value); };
 $('tplSave').onclick = saveCurrentTemplate;
