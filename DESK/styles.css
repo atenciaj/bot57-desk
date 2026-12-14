@@ -253,3 +253,45 @@ button{font:inherit}
 @media(max-width:1050px){.tfbar,.conn,.clock,.tlabel,.drawhint{display:none}.pnlsum{grid-template-columns:repeat(3,1fr)}}
 @media(max-width:820px){.watch{display:none}.right{width:290px;flex-basis:290px}.sym{display:none}.pnlsum{grid-template-columns:repeat(2,1fr)}}
 
+
+.ventag{margin-left:9px;padding:1px 6px;border-radius:4px;font-size:9px;letter-spacing:.10em;font-weight:700;color:#08100c;background:var(--amber,#fbbf24);vertical-align:middle}
+
+/* ---------- tarjetas de bot: servicio / plegar / maximizar ---------- */
+.chead .svc{font-family:monospace;font-size:8px;letter-spacing:.08em;padding:1px 5px;
+  border-radius:4px;border:1px solid var(--line);color:var(--mut);white-space:nowrap}
+.chead .svc.on{color:var(--green);border-color:#164e3a;background:#07160f}
+.chead .svc.out{color:var(--red);border-color:#4c1d1d;background:#1e0b0b}
+.chead .iconbtn{margin-left:0}
+.iconbtn{border:1px solid var(--line);background:#0a1118;color:var(--mut);cursor:pointer;
+  font-family:monospace;font-size:10px;line-height:1;width:19px;height:17px;border-radius:4px;
+  padding:0;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto}
+.iconbtn:hover{color:var(--cyan);border-color:#155e75;background:#082f3a}
+.card.bot.min .cbody{display:none}
+.card.bot.min{padding-bottom:2px}
+.card.bot.min .chead{margin-bottom:0}
+.card.bot.max{position:fixed;top:56px;left:50%;transform:translateX(-50%);width:min(720px,94vw);
+  max-height:calc(100vh - 84px);overflow:auto;z-index:72;background:var(--panel);
+  border:1px solid #155e75;box-shadow:0 24px 70px rgba(0,0,0,.72);padding:16px 18px}
+.card.bot.max .chevron,.card.bot.max .chead{gap:10px}
+.card.bot.max .chead b{font-size:15px}
+.card.bot.max .kv{font-size:13px;padding:6px 0;border-bottom:1px solid #121c25}
+.card.bot.max .sub{font-size:11px;margin-top:8px}
+.card.bot.max .ctl{font-size:11px;padding:6px 10px}
+.card.bot.out{opacity:.62;border-color:#4c1d1d}
+.card.bot.out .kv b{color:#93a0ac}
+.ctl.svcbtn{color:var(--red);border-color:#4c1d1d;background:#1e0b0b}
+.ctl.svcbtn.in{color:var(--green);border-color:#164e3a;background:#07160f}
+/* Orden manual BOT57: entrada a mercado desde el DESK. */
+.manbox{margin-top:8px;padding-top:7px;border-top:1px solid #16212b}
+.manhead{display:flex;justify-content:space-between;align-items:center;font-size:10px;
+  letter-spacing:.08em;color:var(--mut);margin-bottom:5px}
+.manrow{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--mut)}
+.manrow input{width:62px;background:#0a1118;border:1px solid var(--line);color:var(--txt);
+  font-family:monospace;font-size:11px;padding:3px 5px;border-radius:4px}
+.manrow .munit{opacity:.7}
+.manrow #b57manPrev{margin-left:auto;font-family:monospace;color:var(--mut);text-align:right}
+.ctl.manlong{color:var(--green);border-color:#164e3a;background:#07160f}
+.ctl.manlong:hover{background:#0b2418}
+.ctl.manshort{color:var(--red);border-color:#4c1d1d;background:#1e0b0b}
+.ctl.manshort:hover{background:#2a0d0d}
+#b57manState{margin-top:5px;font-size:10px;line-height:1.35;color:var(--mut);word-break:break-word}

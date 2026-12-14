@@ -9,11 +9,14 @@ cuenta real: solo testnet y claves en el servidor.
 from __future__ import annotations
 
 import argparse
+import calendar
+import csv
 import hashlib
 import hmac
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -22,14 +25,36 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-HERMES = ROOT.parent
-BOT55 = HERMES / "BOT"
-BOT56 = HERMES / "BOTS" / "BOT56"
-BOT57 = HERMES / "BOTS" / "BOT57"
+PROYECTO = ROOT.parent
+
+
+# El DESK puede vivir en dos sitios: dentro del repo (BOT_DESK_57/DESK) o suelto
+# al lado de los bots (BOT-PROYECTO/DESK). El bot que opera de verdad está en
+# BOT-PROYECTO/BOT57, así que se busca PRIMERO ahí (_ARBOL) y solo después en las
+# copias congeladas del repo (BOTS/BOT57), que no tienen heartbeat ni estado.
+_ARBOL = PROYECTO.parent
+
+
+def _resolve(*candidatos: Path) -> Path:
+    """Primera ruta que exista; si ninguna, la primera (para fallar con un error legible)."""
+    for c in candidatos:
+        if c.exists():
+            return c
+    return candidatos[0]
+
+
+BOT55 = _resolve(_ARBOL / "BOT55", PROYECTO / "BOT55", PROYECTO / "BOT")
+BOT56 = _resolve(_ARBOL / "BOT56", PROYECTO / "BOT56", PROYECTO / "BOTS" / "BOT56")
+BOT57 = _resolve(_ARBOL / "BOT57", PROYECTO / "BOT57", PROYECTO / "BOTS" / "BOT57")
+MANUAL_CMD = BOT57 / "state" / "manual_order.json"
+MANUAL_RESULT = BOT57 / "state" / "manual_result.json"
+MANUAL_MAX_NOTIONAL = 500.0
+MANUAL_MIN_NOTIONAL = 50.0
 MARKET = "https://fapi.binance.com"
 TRADE = "https://testnet.binancefuture.com"
 PORT = 8766
@@ -37,7 +62,25 @@ AUDIT = ROOT / "state" / "audit.log"
 ALERTS = ROOT / "state" / "alerts.json"
 ALERT_STATE = ROOT / "state" / "alert_state.json"
 ALERT_LOCK = threading.Lock()
+SERVICE = ROOT / "state" / "service.json"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_CMD_ENC = "oem" if os.name == "nt" else "utf-8"
+OPS_CSV = BOT57 / "state" / "operaciones.csv"
+OPS_LOCK = threading.Lock()
+OPS_REFRESH = {"last": 0.0}
+_PROC_CACHE: dict = {}
+
+
+def run_quiet(args, timeout=10):
+    """Lanza un comando sin abrir ventana de consola.
+
+    serve.py se inicia con CREATE_NO_WINDOW (no tiene consola propia), así que
+    cualquier subproceso lanzado sin ese flag abre una consola nueva que
+    aparece y desaparece en pantalla: eso producía el parpadeo cada 5 s.
+    """
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                          encoding=_CMD_ENC, errors="replace",
+                          creationflags=CREATE_NO_WINDOW).stdout
 
 sys.path.insert(0, str(BOT56))
 try:
@@ -75,12 +118,39 @@ def cached(key: str, ttl: float, fn):
 
 
 def public(path: str, **params):
-    url = MARKET + path
+    return public_at(MARKET, path, **params)
+
+
+def public_at(base: str, path: str, **params):
+    url = base + path
     if params:
         url += "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"User-Agent": "bot-desk/1.0"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.load(resp)
+
+
+def venue_base() -> str:
+    """Venue donde viven las órdenes de los bots: la serie que se puede operar."""
+    return TRADE
+
+
+def venue_last(symbol: str = "BTCUSDT") -> float:
+    try:
+        return float(public_at(venue_base(), "/fapi/v1/ticker/price",
+                               symbol=symbol)["price"])
+    except Exception:
+        return 0.0
+
+
+def venue_basis(symbol: str = "BTCUSDT") -> float:
+    """Cuánto se separa el venue de ejecución del mercado real (fracción)."""
+    try:
+        real = float(public_at(MARKET, "/fapi/v1/ticker/price", symbol=symbol)["price"])
+        ven = venue_last(symbol)
+    except Exception:
+        return 1.0
+    return (ven / real) if real > 0 and ven > 0 else 1.0
 
 
 def signed(path: str, params: dict | None = None, method: str = "GET"):
@@ -179,12 +249,12 @@ def bot57() -> dict:
     except Exception:
         pass
     try:
-        md = signed("/fapi/v1/positionSide/dual") or {}
+        md = cached("dual57", 60, lambda: signed("/fapi/v1/positionSide/dual") or {}) or {}
         hedge = bool(md.get("dualSidePosition"))
     except Exception:
         hedge = False
     try:
-        mark = float((signed("/fapi/v1/premiumIndex", {"symbol": "BTCUSDT"}) or {}).get("markPrice") or 0)
+        mark = float((cached("prem57", 12, lambda: signed("/fapi/v1/premiumIndex", {"symbol": "BTCUSDT"}) or {}) or {}).get("markPrice") or 0)
     except Exception:
         mark = 0.0
     positions = []
@@ -219,13 +289,119 @@ def bot57() -> dict:
         label = (label + " · " if label != "FLAT" else "") + "LÍMITE " + "+".join(x["side"] for x in pending)
     return {
         "ok": True, "alive": alive, "pid": pid or None, "halted": (BOT57 / "state" / "HALT").exists(),
-        "symbol": c.get("symbol", "BTCUSDT"), "label": label, "hedge": hedge, "mark": mark, "positions": positions,
+        "symbol": c.get("symbol", "BTCUSDT"), "label": label, "hedge": hedge, "mark": mark,
+        "last": cached("vlast:BTCUSDT", 12, lambda: venue_last(c.get("symbol", "BTCUSDT"))),
+        "basis_pct": cached("vbasis:BTCUSDT", 30, lambda: round((venue_basis(c.get("symbol", "BTCUSDT")) - 1) * 100, 4)),
+        "positions": positions,
         "pending": pending, "upnl": round(sum(x["upnl"] for x in positions), 2),
         "last_bar": st.get("last_bar", 0), "range": st.get("range"),
+        "mtf": st.get("mtf"),
+        "manual": _load(MANUAL_RESULT, {}) or None,
+        "manual_pending": _load(MANUAL_CMD, {}) or None,
         "config": c,
         "paper": (BOT57 / "state" / "paper.json").exists(),
         "heartbeat": hb,
     }
+
+
+def ops_refresh(max_age: float = 240.0) -> None:
+    """Regenera operaciones.csv desde los fills del exchange si está viejo."""
+    if not OPS_LOCK.acquire(blocking=False):
+        return
+    try:
+        try:
+            if time.time() - OPS_CSV.stat().st_mtime < max_age:
+                return
+        except OSError:
+            pass
+        subprocess.run([sys.executable, str(BOT57 / "stats57.py"),
+                        "--csv", "state/operaciones.csv"],
+                       cwd=str(BOT57), timeout=120, capture_output=True,
+                       creationflags=CREATE_NO_WINDOW)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        OPS_LOCK.release()
+
+
+def ops_closed() -> list[dict]:
+    """Operaciones cerradas con hora de entrada/salida y precio real de fill."""
+    rows: list[dict] = []
+    try:
+        with open(OPS_CSV, encoding="utf-8", errors="ignore") as fh:
+            for r in csv.DictReader(fh):
+                try:
+                    opened = calendar.timegm(time.strptime(r["abierta_utc"], "%Y-%m-%d %H:%M:%S")) * 1000
+                except Exception:  # noqa: BLE001
+                    continue
+                closed = None
+                if (r.get("cerrada_utc") or "").strip():
+                    try:
+                        closed = calendar.timegm(
+                            time.strptime(r["cerrada_utc"].strip(), "%Y-%m-%d %H:%M:%S")) * 1000
+                    except Exception:  # noqa: BLE001
+                        closed = None
+                if closed is None:
+                    continue
+                try:
+                    rows.append({
+                        "side": (r.get("lado") or "").upper(),
+                        "entry_ts": opened, "exit_ts": closed,
+                        "entry": float(r.get("entrada") or 0),
+                        "exit": float(r.get("salida") or 0),
+                        "qty": float(r.get("qty") or 0),
+                        "net": round(float(r.get("neto") or 0), 4),
+                        "partials": int(float(r.get("parciales") or 0)),
+                        "result": r.get("resultado") or "",
+                    })
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    return rows
+
+
+def ops57(symbol: str = "BTCUSDT") -> dict:
+    """Operaciones ejecutadas (entrada → salida) para pintarlas en el gráfico.
+
+    La fuente es el registro de fills reales del exchange (operaciones.csv, que
+    regenera stats57.py) y no el log del bot: el log escribe la hora de cierre en
+    los dos campos y no sabe cuándo se abrió la posición.
+    """
+    try:
+        sym = json.loads((BOT57 / "config.json").read_text(encoding="utf-8")).get("symbol", "BTCUSDT")
+    except Exception:  # noqa: BLE001
+        sym = "BTCUSDT"
+    if symbol != sym:
+        return {"ok": True, "symbol": symbol, "closed": [], "open": []}
+    if time.time() - OPS_REFRESH["last"] > 60:
+        OPS_REFRESH["last"] = time.time()
+        threading.Thread(target=ops_refresh, daemon=True).start()
+    closed = [o for o in ops_closed() if o["entry"] and o["exit"]]
+    try:
+        st = json.loads((BOT57 / "state" / "live.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        st = {}
+    try:
+        mark = float(venue_last(symbol) or 0)
+    except Exception:  # noqa: BLE001
+        mark = 0.0
+    opens = []
+    for name, p in (st.get("positions") or {}).items():
+        try:
+            opens.append({"side": name, "entry_ts": int(p.get("opened_ts") or 0),
+                          "entry": float(p.get("entry") or 0), "mark": mark,
+                          "stop": float(p.get("stop") or 0),
+                          "target": float(p.get("target") or 0),
+                          "qty": float(p.get("qty") or 0)})
+        except (TypeError, ValueError):
+            continue
+    try:
+        age = int(time.time() - OPS_CSV.stat().st_mtime)
+    except OSError:
+        age = -1
+    return {"ok": True, "symbol": symbol, "closed": closed[-120:], "open": opens,
+            "csv_age_s": age, "source": "fills del exchange"}
 
 
 def account() -> dict:
@@ -249,11 +425,12 @@ def account() -> dict:
 
 
 def quotes() -> list[dict]:
+    """Precios de la watchlist en el venue de ejecución: la misma serie del gráfico."""
     cfg = bot55_config()
     symbols = ["BTC"] + cfg["symbols"]
     want = {s + "USDT" for s in symbols}
     try:
-        rows = public("/fapi/v1/ticker/24hr")
+        rows = public_at(venue_base(), "/fapi/v1/ticker/24hr")
     except Exception:
         rows = []
     found = {}
@@ -269,11 +446,11 @@ def quotes() -> list[dict]:
 
 def overview() -> dict:
     cfg = bot55_config()
-    acct = cached("account", 10, account)
+    acct = cached("account", 20, account)
     b55 = bot55()
-    b56 = cached("bot56", 5, bot56)
-    b57 = cached("bot57", 3, bot57)
-    q = cached("quotes", 5, quotes)
+    b56 = cached("bot56", 10, bot56)
+    b57 = cached("bot57", 12, bot57)
+    q = cached("quotes", 15, quotes)
     alerts = []
     for s in b55.get("signals", [])[:6]:
         alerts.append({"ts": s["ts"], "src": "BOT55", "symbol": s["symbol"],
@@ -286,6 +463,7 @@ def overview() -> dict:
     alerts.sort(key=lambda x: x["ts"], reverse=True)
     out = {"now": int(time.time() * 1000), "bot55": b55, "bot56": b56, "bot57": b57,
             "account": acct, "quotes": q, "alerts": alerts[:10],
+            "service": service_map(),
             "config": {"donchian": cfg["limits"].get("donchian", 55),
                        "ema": cfg["limits"].get("ema", 200),
                        "timeframe": cfg["limits"].get("timeframe", "4h")},
@@ -296,13 +474,25 @@ def overview() -> dict:
     return out
 
 
-def candles(symbol: str, interval: str, limit: int = 600) -> list[dict]:
-    rows = public("/fapi/v1/klines", symbol=symbol, interval=interval, limit=limit)
+def candles(symbol: str, interval: str, limit: int = 600, venue: str = "trade") -> list[dict]:
+    """Velas del venue de ejecución por defecto: el precio que se puede tocar."""
+    base = venue_base() if venue != "real" else MARKET
+    rows = public_at(base, "/fapi/v1/klines", symbol=symbol, interval=interval, limit=limit)
     out = []
     for k in rows:
         out.append({"time": int(k[0]) // 1000, "open": float(k[1]), "high": float(k[2]),
                     "low": float(k[3]), "close": float(k[4]), "volume": float(k[5])})
     return out
+
+
+def mark_series(symbol: str, interval: str = "5m", limit: int = 600) -> list[dict]:
+    """Precio de marca del venue: el que dispara stops y liquidaciones."""
+    try:
+        rows = public_at(venue_base(), "/fapi/v1/markPriceKlines",
+                         symbol=symbol, interval=interval, limit=limit)
+    except Exception:
+        return []
+    return [{"time": int(k[0]) // 1000, "value": float(k[4])} for k in rows]
 
 
 def markers(symbol: str, interval: str, candles_data: list[dict]) -> list[dict]:
@@ -386,27 +576,34 @@ def liquidity(symbol: str, interval: str = "5m") -> dict:
         ks = liqmap.klines(symbol, "5m", 500)
         oi = liqmap.open_interest(symbol, "5m", 500)
         m = liqmap.build(ks, oi, 0.1, window=5)
+        # El mapa se calcula con datos reales (el histórico de OI solo existe
+        # ahí) y se traslada al precio del venue con el mismo factor que usa
+        # BOT57: misma geometría, misma serie que el gráfico.
+        s = cached("basis:" + symbol, 10, lambda: venue_basis(symbol)) or 1.0
+        price_v = m["price"] * s
         zones = []
         for side in ("long", "short"):
             for lev in liqmap.LEVERAGES:
                 others = [(l, m[side][l]) for l in liqmap.LEVERAGES if l != lev]
                 zs = liqmap.zones(m[side][lev], m["grid"], 8.0, 4, others)
                 for z in zs[:3]:
-                    if side == "long" and z["to"] >= m["price"]:
+                    if side == "long" and z["to"] * s >= price_v:
                         continue
-                    if side == "short" and z["from"] <= m["price"]:
+                    if side == "short" and z["from"] * s <= price_v:
                         continue
                     zones.append({
-                        "side": side, "tier": lev, "from": z["from"], "to": z["to"],
+                        "side": side, "tier": lev,
+                        "from": round(z["from"] * s, 4), "to": round(z["to"] * s, 4),
                         "buckets": z["buckets"], "score": round(z["score"], 1),
                         "tiers": z.get("tiers", 1), "tier_ids": z.get("tier_ids", []),
                     })
-        zones.sort(key=lambda z: abs((z["from"] + z["to"]) / 2 - m["price"]))
+        zones.sort(key=lambda z: abs((z["from"] + z["to"]) / 2 - price_v))
         return {
             "ok": True, "symbol": symbol, "interval": interval,
-            "price": m["price"], "grid": m["grid"], "long": m["long"],
+            "price": price_v, "grid": m["grid"], "long": m["long"],
             "short": m["short"], "all": m["all"], "bucket_pct": 0.1,
             "mmr": m["mmr"], "zones": zones[:14], "ts": int(time.time() * 1000),
+            "basis_pct": round((s - 1.0) * 100, 4),
             "quality": {"oi_points": len(oi), "source": "binance-oi-5m"},
         }
     except Exception as exc:  # noqa: BLE001
@@ -431,23 +628,50 @@ def audit_tail(n: int = 8) -> list[dict]:
         return []
 
 
-def proc_alive(pid: int) -> bool:
-    try:
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                             capture_output=True, text=True, timeout=5).stdout
-        return str(pid) in out
-    except Exception:
+def proc_alive(pid: int, image_hint: str = "") -> bool:
+    """True sólo si el PID existe Y el ejecutable encaja con image_hint.
+
+    Comprobar el número suelto no basta: Windows reutiliza PIDs, y tras un
+    taskkill el pid viejo puede pertenecer ya a otro programa, con lo que el
+    DESK diría «ya activo» y no arrancaría nada.
+    """
+    if not pid:
         return False
+    key = ("alive", pid, image_hint)
+    hit = _PROC_CACHE.get(key)
+    if hit and time.time() - hit[1] < 8:
+        return hit[0]
+    ok = False
+    try:
+        out = run_quiet(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], timeout=5)
+        for line in out.splitlines():
+            cells = [c.strip('"') for c in line.split('","')]
+            if len(cells) < 2:
+                continue
+            name = cells[0].lstrip('"').lower()
+            if cells[1].strip('"') != str(pid):
+                continue
+            ok = (not image_hint) or name.startswith(image_hint.lower())
+            break
+    except Exception:  # noqa: BLE001
+        ok = False
+    _PROC_CACHE[key] = (ok, time.time())
+    return ok
 
 
 def pids_for(script: str) -> list[int]:
+    key = ("pids", script)
+    hit = _PROC_CACHE.get(key)
+    if hit and time.time() - hit[1] < 15:
+        return hit[0]
     try:
-        ps = subprocess.run(["powershell", "-NoProfile", "-Command",
-                             "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*" + script + "*' } | Select-Object -ExpandProperty ProcessId"],
-                            capture_output=True, text=True, timeout=10).stdout
-        return [int(x) for x in ps.split() if x.strip().isdigit()]
-    except Exception:
-        return []
+        ps = run_quiet(["powershell", "-NoProfile", "-Command",
+                        "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*" + script + "*' } | Select-Object -ExpandProperty ProcessId"], timeout=10)
+        out = [int(x) for x in ps.split() if x.strip().isdigit()]
+    except Exception:  # noqa: BLE001
+        out = []
+    _PROC_CACHE[key] = (out, time.time())
+    return out
 
 
 def run_hidden(args: list[str], cwd: Path, log_name: str) -> int:
@@ -457,6 +681,80 @@ def run_hidden(args: list[str], cwd: Path, log_name: str) -> int:
     p = subprocess.Popen(args, cwd=str(cwd), stdout=fh, stderr=subprocess.STDOUT,
                          creationflags=CREATE_NO_WINDOW)
     return p.pid
+
+
+def service_map() -> dict[str, str]:
+    """Estado de servicio por bot: 'on' (en servicio) u 'out' (fuera de servicio).
+
+    Lo decide el BOT DESK, no el bot: 'out' bloquea en el servidor Iniciar y
+    Reanudar, así que un bot fuera de servicio no se puede arrancar desde la web
+    aunque alguien pulse el botón.
+    """
+    raw = _load(SERVICE, {})
+    out = {}
+    for bot in ("bot55", "bot56", "bot57"):
+        rec = raw.get(bot)
+        out[bot] = "out" if isinstance(rec, dict) and rec.get("state") == "out" else "on"
+    return out
+
+
+def set_service(bot: str, state: str, note: str = "") -> None:
+    raw = _load(SERVICE, {})
+    raw[bot] = {"state": state, "ts": int(time.time() * 1000), "note": note[:200]}
+    _save(SERVICE, raw)
+
+
+def bot57_pid() -> int:
+    try:
+        return int((BOT57 / "state" / "testnet57.pid").read_text().strip())
+    except Exception:
+        return 0
+
+
+def _bot57_open_positions() -> int:
+    try:
+        live = json.loads((BOT57 / "state" / "live.json").read_text(encoding="utf-8"))
+        return len(live.get("positions") or {})
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def start_bot57() -> str:
+    pid = bot57_pid()
+    if pid and proc_alive(pid, "python"):
+        return f"BOT57 ya activo (pid {pid})"
+    loop_s = "15"
+    try:
+        cfg = json.loads((BOT57 / "config.json").read_text(encoding="utf-8"))
+        loop_s = str(int(cfg.get("loop_seconds") or 15))
+    except Exception:  # noqa: BLE001
+        pass
+    # -u: sin buffer. Sin él el stdout se queda en memoria y state/bot57.out no
+    # crece hasta juntar 8 KB, así que un bot recién reiniciado parece mudo.
+    p = run_hidden([sys.executable, "-u", "testnet57.py", "--loop", loop_s],
+                   BOT57, "bot57.out")
+    return f"BOT57 iniciado (pid {p}, loop {loop_s}s)"
+
+
+def stop_bot57() -> str:
+    pid = bot57_pid()
+    if not pid or not proc_alive(pid, "python"):
+        (BOT57 / "state" / "testnet57.pid").unlink(missing_ok=True)
+        return "BOT57 ya estaba detenido"
+    npos = _bot57_open_positions()
+    run_quiet(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=15)
+    # taskkill /F se salta el finally del bot: hay que dejar el estado a mano o
+    # el panel muestra «loop: true» y una posición que ya nadie gestiona.
+    (BOT57 / "state" / "testnet57.pid").unlink(missing_ok=True)
+    try:
+        (BOT57 / "state" / "heartbeat57.json").write_text(json.dumps({
+            "ts": int(time.time() * 1000), "pid": 0, "loop": False,
+            "positions": npos, "pending": 0, "stopped_by": "desk",
+        }), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    tail = f" · {npos} posición(es) abierta(s) con su stop en el exchange" if npos else ""
+    return f"BOT57 detenido (pid {pid}){tail}"
 
 
 def start_bot55() -> str:
@@ -482,7 +780,7 @@ def stop_bot55() -> str:
     pid = int(hb.get("pid") or 0)
     if not pid or not proc_alive(pid):
         return "BOT55 ya estaba detenido"
-    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+    run_quiet(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=15)
     return f"BOT55 detenido (pid {pid})"
 
 
@@ -500,13 +798,17 @@ def start_bot56() -> str:
 
 def stop_bot56() -> str:
     r = subprocess.run([sys.executable, "testnet_bot.py", "--stop"], cwd=str(BOT56),
-                       capture_output=True, text=True, timeout=30)
+                       capture_output=True, text=True, timeout=30,
+                       encoding=_CMD_ENC, errors="replace",
+                       creationflags=CREATE_NO_WINDOW)
     return (r.stdout or r.stderr or "BOT56 detenido").strip()[:300]
 
 
 def flatten_bot56() -> str:
     r = subprocess.run([sys.executable, "testnet_bot.py", "--flatten"], cwd=str(BOT56),
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, timeout=60,
+                       encoding=_CMD_ENC, errors="replace",
+                       creationflags=CREATE_NO_WINDOW)
     return (r.stdout or r.stderr or "BOT56 plano").strip()[:300]
 
 
@@ -556,31 +858,132 @@ def do_control(payload: dict, origin: str, remote: str) -> dict:
         return {"ok": False, "error": "origen no permitido"}
     if confirm != "CONFIRMAR":
         return {"ok": False, "error": "escribe CONFIRMAR para ejecutar"}
-    if bot not in ("bot55", "bot56") or action not in ("start", "stop", "halt", "resume", "flatten"):
+    if bot not in ("bot55", "bot56", "bot57") or action not in (
+            "start", "stop", "halt", "resume", "flatten", "service_out", "service_in"):
         return {"ok": False, "error": "acción o bot inválido"}
+    base = {"bot55": BOT55, "bot56": BOT56, "bot57": BOT57}[bot]
+    starters = {"bot55": start_bot55, "bot56": start_bot56, "bot57": start_bot57}
+    stoppers = {"bot55": stop_bot55, "bot56": stop_bot56, "bot57": stop_bot57}
+    if service_map().get(bot) == "out" and action in ("start", "resume"):
+        return {"ok": False, "error": f"{bot.upper()} está fuera de servicio: "
+                                      f"ponlo en servicio antes de arrancarlo"}
+    if bot == "bot57" and action in ("halt", "resume"):
+        return {"ok": False, "error": "BOT57 no lee HALT: usa Parar (detiene el proceso) "
+                                      "o Fuera de servicio"}
+    if bot == "bot57" and action == "flatten":
+        return {"ok": False, "error": "BOT57 opera en hedge: su cierre va por el bot, no por Flatten"}
     try:
-        if action == "halt":
-            path = (BOT55 if bot == "bot55" else BOT56) / "state" / "HALT"
-            path.write_text("HALT desde BOT DESK\n", encoding="utf-8")
+        if action == "service_out":
+            (base / "state").mkdir(parents=True, exist_ok=True)
+            if bot != "bot57":
+                (base / "state" / "HALT").write_text("FUERA DE SERVICIO desde BOT DESK\n",
+                                                     encoding="utf-8")
+            msg = stoppers[bot]()
+            set_service(bot, "out", "desde BOT DESK")
+            msg = f"{bot.upper()} fuera de servicio · {msg}"
+        elif action == "service_in":
+            set_service(bot, "on", "desde BOT DESK")
+            halted = (base / "state" / "HALT").exists()
+            msg = f"{bot.upper()} en servicio" + (
+                " · sigue en HALT: pulsa Reanudar para permitir entradas" if halted else "")
+        elif action == "halt":
+            (base / "state" / "HALT").write_text("HALT desde BOT DESK\n", encoding="utf-8")
             msg = f"{bot.upper()} en HALT"
         elif action == "resume":
-            path = (BOT55 if bot == "bot55" else BOT56) / "state" / "HALT"
-            path.unlink(missing_ok=True)
+            (base / "state" / "HALT").unlink(missing_ok=True)
             msg = f"{bot.upper()} reanudado"
         elif action == "flatten":
             msg = flatten_bot55() if bot == "bot55" else flatten_bot56()
         elif action == "start":
-            msg = start_bot55() if bot == "bot55" else start_bot56()
+            msg = starters[bot]()
         else:
-            msg = stop_bot55() if bot == "bot55" else stop_bot56()
+            msg = stoppers[bot]()
         audit_write(action, bot, True, msg, remote)
-        alert_add("warn" if action in ("halt", "stop", "flatten") else "info",
+        alert_add("warn" if action in ("halt", "stop", "flatten", "service_out") else "info",
                   bot.upper(), f"{bot.upper()} {action}", msg, f"ctl:{bot}:{action}:{int(time.time())}", 5)
         return {"ok": True, "detail": msg, "audit": audit_tail(6)}
     except Exception as exc:  # noqa: BLE001
         audit_write(action, bot, False, str(exc), remote)
         return {"ok": False, "error": str(exc)[:300]}
 
+
+
+def do_manual(payload: dict, origin: str, remote: str) -> dict:
+    """Encola una orden manual de BOT57; la ejecuta el propio bot.
+
+    El DESK no manda la orden al exchange: deja el comando en
+    `state/manual_order.json` y el bucle del bot lo ejecuta en su siguiente
+    pasada (≤ `loop_seconds`). Así la posición nace con stop y TP colocados y
+    `manage()` la sigue como cualquier otra; una orden enviada desde aquí sin
+    dueño del estado quedaría sin protección en cuanto el bot reiniciase.
+    """
+    kind = str(payload.get("kind") or "open").lower()
+    side = str(payload.get("side") or "").upper()
+    confirm = str(payload.get("confirm") or "").strip().upper()
+    if origin and not re.match(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?(/|$)", origin):
+        return {"ok": False, "error": "origen no permitido: abre el DESK en 127.0.0.1"}
+    if confirm != "CONFIRMAR":
+        return {"ok": False, "error": "escribe CONFIRMAR para enviar la orden"}
+    if kind not in ("open", "close") or side not in ("LONG", "SHORT"):
+        return {"ok": False, "error": "orden inválida: kind open/close y side LONG/SHORT"}
+    pid = bot57_pid()
+    if not (pid and proc_alive(pid, "python")):
+        return {"ok": False, "error": "BOT57 está parado: arráncalo para que la orden "
+                                      "nazca con su stop y su TP en el exchange"}
+    hb = _load(BOT57 / "state" / "heartbeat57.json", {})
+    age = (time.time() * 1000 - float(hb.get("ts") or 0)) / 1000
+    if age > max(120.0, 4 * float((hb.get("loop_seconds") or 15))):
+        return {"ok": False, "error": f"el bucle de BOT57 no late desde hace {age:.0f} s: "
+                                      "mira state/bot57.out antes de operar"}
+    st = _load(BOT57 / "state" / "live.json", {})
+    if kind == "open":
+        if (BOT57 / "state" / "HALT").exists():
+            return {"ok": False, "error": "BOT57 está en HALT: reanúdalo o quita la marca"}
+        if side in (st.get("positions") or {}):
+            return {"ok": False, "error": f"ya hay una posición {side} abierta: usa Cerrar"}
+        try:
+            md = signed("/fapi/v1/positionSide/dual") or {}
+            if not md.get("dualSidePosition"):
+                return {"ok": False, "error": "la cuenta está en one-way: BOT57 exige hedge mode"}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"no se pudo leer el modo de posición: {str(exc)[:120]}"}
+        try:
+            notional = float(payload.get("notional") or 0)
+        except Exception:
+            notional = 0.0
+        cfg = _load(BOT57 / "config.json", {})
+        cap = min(MANUAL_MAX_NOTIONAL, float(cfg.get("max_notional_per_side") or MANUAL_MAX_NOTIONAL))
+        if notional < MANUAL_MIN_NOTIONAL or notional > cap:
+            return {"ok": False, "error": f"tamaño fuera de rango: {MANUAL_MIN_NOTIONAL:.0f} a {cap:.0f} USDT"}
+    else:
+        if side not in (st.get("positions") or {}) and not _bot57_position_on_exchange(side):
+            return {"ok": False, "error": f"no hay posición {side} abierta"}
+        notional = 0.0
+    prev = _load(MANUAL_CMD, {})
+    if prev and (time.time() * 1000 - float(prev.get("ts") or 0)) < 60_000:
+        return {"ok": False, "error": "ya hay una orden manual en curso: espera a que el bot la tome"}
+    cmd = {"id": uuid.uuid4().hex[:12], "ts": int(time.time() * 1000), "kind": kind,
+           "side": side, "notional": round(notional, 2), "origin": remote}
+    _save(MANUAL_CMD, cmd)
+    detail = (f"{side} a mercado por {notional:.0f} USDT · stop y TP del mapa 100x"
+              if kind == "open" else f"cierro {side} a mercado")
+    audit_write(f"manual_{kind}", "bot57", True,
+                f"{detail} (cmd {cmd['id']}, pendiente de ejecutar)", remote)
+    alert_add("warn", "BOT57", f"orden manual {side}",
+              detail, f"man:{cmd['id']}", 0)
+    return {"ok": True, "detail": f"{detail} · encolada ({cmd['id']})",
+            "id": cmd["id"], "audit": audit_tail(6)}
+
+
+def _bot57_position_on_exchange(side: str) -> bool:
+    try:
+        rows = signed("/fapi/v2/positionRisk") or []
+        for r in rows:
+            if r.get("symbol") == "BTCUSDT" and r.get("positionSide") == side:
+                return abs(float(r.get("positionAmt") or 0)) > 0
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 
 def _load(path: Path, default):
@@ -842,7 +1245,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if u.path != "/api/control":
+        if u.path not in ("/api/control", "/api/manual"):
             self.send_error(404)
             return
         try:
@@ -850,7 +1253,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(min(n, 4096)) or b"{}")
             origin = self.headers.get("Origin") or self.headers.get("Referer") or ""
             remote = self.client_address[0]
-            result = do_control(payload, origin, remote)
+            result = (do_manual if u.path == "/api/manual" else do_control)(payload, origin, remote)
         except Exception as exc:  # noqa: BLE001
             result = {"ok": False, "error": str(exc)[:200]}
         body = json.dumps(result, ensure_ascii=False).encode()
@@ -871,12 +1274,24 @@ class Handler(BaseHTTPRequestHandler):
                 symbol = q.get("symbol", "BTCUSDT")
                 interval = q.get("interval", "5m")
                 limit = max(60, min(1500, int(q.get("limit", 600))))
-                self._send(json.dumps(candles(symbol, interval, limit), default=str).encode(), "application/json")
+                self._send(json.dumps(cached(f"kl:{symbol}:{interval}:{limit}", 8,
+                                             lambda: candles(symbol, interval, limit)),
+                                      default=str).encode(), "application/json")
             elif u.path == "/api/markers":
                 symbol = q.get("symbol", "BTCUSDT")
                 interval = q.get("interval", "5m")
-                cs = candles(symbol, interval)
+                cs = cached(f"kl:{symbol}:{interval}:600", 8,
+                            lambda: candles(symbol, interval, 600))
                 self._send(json.dumps(markers(symbol, interval, cs), default=str).encode(), "application/json")
+            elif u.path == "/api/ops":
+                symbol = q.get("symbol", "BTCUSDT")
+                self._send(json.dumps(ops57(symbol), default=str).encode(), "application/json")
+            elif u.path == "/api/mark":
+                symbol = q.get("symbol", "BTCUSDT")
+                interval = q.get("interval", "5m")
+                limit = max(60, min(1500, int(q.get("limit", 600))))
+                self._send(json.dumps(mark_series(symbol, interval, limit),
+                                      default=str).encode(), "application/json")
             elif u.path == "/api/pnl":
                 self._send(json.dumps(pnl_data(q.get("bot", "bot56"), int(q.get("days", 90))),
                                       default=str).encode(), "application/json")
@@ -908,10 +1323,12 @@ class Server(ThreadingHTTPServer):
 
 
 def main() -> int:
+    global PORT
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--host", default="127.0.0.1")
     args = ap.parse_args()
+    PORT = args.port
     load_env()
     srv = Server((args.host, args.port), Handler)
     print(f"BOT DESK · http://{args.host}:{args.port}")

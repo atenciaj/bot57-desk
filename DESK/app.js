@@ -3,6 +3,45 @@ const fmt = (n, d = 2) => Number(n).toLocaleString('en-US', {minimumFractionDigi
 const money = v => (Number(v) >= 0 ? '+' : '') + '$' + fmt(Number(v), 2);
 const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const base = s => s.replace('USDT','');
+/* Escribe HTML sólo si cambió: las listas se refrescan cada 5 s y repintarlas
+   idénticas produce titileo visible sin aportar nada. */
+const setHTML = (el, html) => { if (el && el.__html !== html) { el.__html = html; el.innerHTML = html; } };
+// Actualiza en sitio: si el nodo y sus hijos tienen la misma forma, cambia sólo
+// el texto y los atributos. Reemplazar el nodo (aunque sea pequeño) es un frame
+// en blanco cada refresco, y eso es lo que se ve como titileo.
+const morphNode = (a, b) => {
+  if (!a || !b || a.nodeName !== b.nodeName) { if (a) a.replaceWith(b); return; }
+  for (const at of Array.from(b.attributes || [])) {
+    if (a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value);
+  }
+  for (const at of Array.from(a.attributes || [])) {
+    if (!b.hasAttribute(at.name)) a.removeAttribute(at.name);
+  }
+  const ac = Array.from(a.childNodes), bc = Array.from(b.childNodes);
+  const sameShape = ac.length === bc.length && ac.every((n, i) => n.nodeType === bc[i].nodeType);
+  if (!sameShape) { a.replaceWith(b); return; }
+  for (let i = 0; i < bc.length; i++) {
+    if (bc[i].nodeType === 3) { if (ac[i].nodeValue !== bc[i].nodeValue) ac[i].nodeValue = bc[i].nodeValue; }
+    else if (bc[i].nodeType === 1) morphNode(ac[i], bc[i]);
+  }
+};
+// Como setHTML, pero para listas: reemplaza sólo las filas cuyo HTML cambió.
+// Un innerHTML completo borra y recrea todos los nodos, y cada recreación es un
+// frame en blanco = parpadeo visible.
+const setList = (el, html) => {
+  if (!el) return;
+  const sig = html == null ? '' : String(html);
+  if (el.__listSig === sig) return;
+  el.__listSig = sig;
+  const tmp = document.createElement('div');
+  tmp.innerHTML = sig;
+  const cur = Array.from(el.children), nxt = Array.from(tmp.children);
+  for (let i = 0; i < nxt.length; i++) {
+    if (!cur[i]) { el.appendChild(nxt[i]); continue; }
+    if (cur[i].outerHTML !== nxt[i].outerHTML) morphNode(cur[i], nxt[i]);
+  }
+  for (let i = nxt.length; i < cur.length; i++) cur[i].remove();
+};
 
 const QP = new URLSearchParams(location.search);
 let symbol = QP.get('symbol') || 'BTCUSDT';
@@ -20,11 +59,18 @@ let liqTier = 'all';
 let liqUnit = '#';
 let OVER = null;
 let PLAN = null;
+let B57 = {};
 let PLAN57 = [];
 let PLAN57_SYMBOL = 'BTCUSDT';
+let OPS = {closed: [], open: []};
+let OPS_SYMBOL = '';
+let showOps = true;
 let RANGE57 = null;
 let loading = false;
 let lastLoad = 0;
+let lastCandleSig = '';
+let lastMarkerSig = '';
+let lastCandleMeta = null;
 let pendingAction = null;
 let view = 'chart';
 let PNL = null;
@@ -40,6 +86,7 @@ try {
     layout = String(ws.layout || '1');
     savedSecondaries = Array.isArray(ws.secondaries) ? ws.secondaries : [];
     showLiq = ws.liq !== false; liqTier = ws.liqTier || 'all'; liqUnit = ws.liqUnit || '#';
+    showOps = ws.ops !== false;
   }
 } catch (e) {}
 if (QP.get('liqTier')) liqTier = ['all','10','25','50','100'].includes(QP.get('liqTier')) ? QP.get('liqTier') : 'all';
@@ -75,6 +122,11 @@ const donHi = chart.addLineSeries({color: 'rgba(251,191,36,.55)', lineWidth: 1, 
   priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false});
 const donLo = chart.addLineSeries({color: 'rgba(251,191,36,.55)', lineWidth: 1, lineStyle: 2,
   priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false});
+// Precio de marca del venue: la referencia con la que se ejecutan stops y
+// liquidaciones. El gráfico (velas) es el último precio negociado; esta línea
+// punteada es la segunda lectura que muestra cualquier exchange de futuros.
+const markSeries = chart.addLineSeries({color: 'rgba(251,191,36,.9)', lineWidth: 1, lineStyle: 3,
+  priceLineVisible: true, lastValueVisible: true, crosshairMarkerVisible: false, title: 'MARK'});
 
 const overlay = $('overlay');
 const octx = overlay.getContext('2d');
@@ -99,6 +151,7 @@ function drawOverlay() {
   drawPlan(w, h);
   drawPlans57(w, h);
   drawRange57(w, h);
+  drawOps(w, h);
   const drawOne = d => {
     if (d.type === 'h') {
       const y = candleSeries.priceToCoordinate(d.price);
@@ -321,7 +374,8 @@ function createSecondary(cfg) {
   sc.priceScale('vol').applyOptions({scaleMargins:{top:0.84,bottom:0.02}});
   const ef = sc.addLineSeries({color:'#22d3ee',lineWidth:1,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false});
   const es = sc.addLineSeries({color:'#a78bfa',lineWidth:1,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false});
-  const s = {el, chart:sc, chartEl, candle:cs, volume:vol, emaF:ef, emaS:es, symSel, tfSel, px,
+  const mk = sc.addLineSeries({color:'rgba(251,191,36,.9)',lineWidth:1,lineStyle:3,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false});
+  const s = {el, chart:sc, chartEl, candle:cs, volume:vol, emaF:ef, emaS:es, mark:mk, symSel, tfSel, px,
              symbol:cfg.symbol, interval:cfg.interval};
   secondaries.push(s);
   el.querySelector('.maxbtn').onclick = () => toggleMax(el);
@@ -335,14 +389,16 @@ function createSecondary(cfg) {
 
 async function loadSecondary(s, fit = false) {
   try {
-    const [cs, ms] = await Promise.all([
+    const [cs, ms, mk] = await Promise.all([
       fetch(`/api/candles?symbol=${s.symbol}&interval=${s.interval}`, {cache:'no-store'}).then(r => r.json()),
-      fetch(`/api/markers?symbol=${s.symbol}&interval=${s.interval}`, {cache:'no-store'}).then(r => r.json())
+      fetch(`/api/markers?symbol=${s.symbol}&interval=${s.interval}`, {cache:'no-store'}).then(r => r.json()),
+      fetch(`/api/mark?symbol=${s.symbol}&interval=${s.interval}`, {cache:'no-store'}).then(r => r.json()).catch(() => [])
     ]);
     if (!Array.isArray(cs) || !cs.length) return;
     s.candle.applyOptions({priceFormat: priceFmt(cs[cs.length-1].close)});
     s.data = cs;
     s.candle.setData(cs);
+    if (s.mark) s.mark.setData(Array.isArray(mk) ? mk : []);
     s.candle.setMarkers(Array.isArray(ms) ? ms : []);
     s.volume.setData(cs.map(c => ({time:c.time, value:c.volume, color:c.close>=c.open?'rgba(52,211,153,.16)':'rgba(248,113,113,.16)'})));
     s.emaF.setData(showEma ? ema(cs, 50) : []);
@@ -393,6 +449,26 @@ function adx(data, n = 14) {
   for (let i = n; i < dx.length; i++) a = (a * (n - 1) + dx[i]) / n;
   return a;
 }
+function applyIndicatorsLast() {
+  /* Camino incremental: recalcula y reemplaza SÓLO el último punto de cada
+     indicador. setData() de la serie completa repinta el canvas entero y es
+     lo que se veía como titileo cada 10 s. */
+  const cs = candlesData || [];
+  if (!cs.length) return;
+  if (showEma) {
+    const ef = ema(cs, 50), es = ema(cs, 200);
+    if (ef.length) emaFast.update(ef[ef.length - 1]);
+    if (es.length) emaSlow.update(es[es.length - 1]);
+  }
+  if (showDon) {
+    const [hi, lo] = donchian(cs, OVER?.config?.donchian || 55);
+    if (hi.length) donHi.update(hi[hi.length - 1]);
+    if (lo.length) donLo.update(lo[lo.length - 1]);
+  }
+  $('indEma').classList.toggle('on', showEma);
+  $('indDon').classList.toggle('on', showDon);
+}
+
 function applyIndicators() {
   const cs = candlesData || [];
   emaFast.setData(showEma && cs.length ? ema(cs, 50) : []);
@@ -422,14 +498,14 @@ function updateLegend() {
   const a = adx(candlesData);
   const ef = ema(candlesData, 50), es = ema(candlesData, 200);
   const f = ef.length ? ef[ef.length-1].value : null, s = es.length ? es[es.length-1].value : null;
-  $('legend').innerHTML =
+  setList($('legend'),
     `<span>O <b>${fmt(c.open, priceFmt(c.close).precision)}</b></span>` +
     `<span>H <b>${fmt(c.high, priceFmt(c.close).precision)}</b></span>` +
     `<span>L <b>${fmt(c.low, priceFmt(c.close).precision)}</b></span>` +
     `<span>C <b>${fmt(c.close, priceFmt(c.close).precision)}</b></span>` +
     (f ? `<span>EMA50 <b>${fmt(f, 1)}</b></span>` : '') +
     (s ? `<span>EMA200 <b>${fmt(s, 1)}</b></span>` : '') +
-    (a ? `<span>ADX <b>${a.toFixed(0)}</b></span>` : '');
+    (a ? `<span>ADX <b>${a.toFixed(0)}</b></span>` : ''));
 }
 
 async function loadChart(fit = true) {
@@ -437,20 +513,55 @@ async function loadChart(fit = true) {
   loading = true;
   $('chartNote').textContent = 'cargando velas…';
   try {
-    const [cs, ms] = await Promise.all([
+    const [cs, ms, mk, ops] = await Promise.all([
       fetch(`/api/candles?symbol=${symbol}&interval=${interval}&limit=${viewBars}`, {cache: 'no-store'}).then(r => r.json()),
-      fetch(`/api/markers?symbol=${symbol}&interval=${interval}`, {cache: 'no-store'}).then(r => r.json())
+      fetch(`/api/markers?symbol=${symbol}&interval=${interval}`, {cache: 'no-store'}).then(r => r.json()),
+      fetch(`/api/mark?symbol=${symbol}&interval=${interval}&limit=${viewBars}`, {cache: 'no-store'}).then(r => r.json()).catch(() => []),
+      fetch(`/api/ops?symbol=${symbol}`, {cache: 'no-store'}).then(r => r.json()).catch(() => null)
     ]);
     if (!Array.isArray(cs) || !cs.length) throw new Error('sin velas');
     candlesData = cs;
-    candleSeries.applyOptions({priceFormat: priceFmt(cs[cs.length-1].close)});
-    candleSeries.setData(cs);
-    volumeSeries.setData(cs.map(c => ({time: c.time, value: c.volume,
-      color: c.close >= c.open ? 'rgba(52,211,153,.18)' : 'rgba(248,113,113,.18)'})));
-    applyIndicators();
-    markersData = Array.isArray(ms) ? ms : [];
-    candleSeries.setMarkers(markersData);
-    if (loupeOn) { loupeShot = null; refreshLoupeShot(); }
+    OPS = (ops && ops.ok) ? ops : {closed: [], open: []};
+    OPS_SYMBOL = symbol;
+    /* Firma de la última vela: si el refresco automático trae lo mismo, no se
+       vuelve a pintar la serie entera (600 velas + 4 indicadores cada 10 s). */
+    const tail = cs[cs.length - 1];
+    const sig = `${symbol}|${interval}|${viewBars}|${cs.length}|${tail.time}|${tail.open}|${tail.high}|${tail.low}|${tail.close}`;
+    const same = !fit && sig === lastCandleSig;
+    lastCandleSig = sig;
+    /* ¿Sólo se movió la última vela (misma serie, mismo hueco temporal)?
+       Entonces basta update() del último punto en vez de setData() de 600. */
+    const ckey = `${symbol}|${interval}|${viewBars}`;
+    const prevTime = (cs[cs.length - 2] || {}).time;
+    const incremental = !fit && !!lastCandleMeta &&
+      lastCandleMeta.key === ckey && lastCandleMeta.n === cs.length &&
+      lastCandleMeta.time === tail.time && lastCandleMeta.prevTime === prevTime;
+    lastCandleMeta = {key: ckey, n: cs.length, time: tail.time, prevTime};
+    if (incremental) {
+      candleSeries.update(tail);
+      volumeSeries.update({time: tail.time, value: tail.volume,
+        color: tail.close >= tail.open ? 'rgba(52,211,153,.18)' : 'rgba(248,113,113,.18)'});
+      if (Array.isArray(mk) && mk.length) {
+        const mLast = mk[mk.length - 1];
+        if (mLast && mLast.time === tail.time) markSeries.update(mLast);
+        else markSeries.setData(mk);
+      }
+      applyIndicatorsLast();
+    } else if (!same) {
+      candleSeries.applyOptions({priceFormat: priceFmt(tail.close)});
+      candleSeries.setData(cs);
+      markSeries.setData(Array.isArray(mk) ? mk : []);
+      volumeSeries.setData(cs.map(c => ({time: c.time, value: c.volume,
+        color: c.close >= c.open ? 'rgba(52,211,153,.18)' : 'rgba(248,113,113,.18)'})));
+      applyIndicators();
+    }
+    const msig = JSON.stringify(ms || []);
+    if (msig !== lastMarkerSig) {
+      lastMarkerSig = msig;
+      markersData = Array.isArray(ms) ? ms : [];
+      candleSeries.setMarkers(markersData);
+    }
+    if (loupeOn && !same) { loupeShot = null; refreshLoupeShot(); }
     if (drawingsKey() !== lastDrawKey) { loadDrawings(); lastDrawKey = drawingsKey(); }
     updateLegend();
     $('chartTitle').textContent = `${symbol} · ${interval}`;
@@ -727,6 +838,108 @@ function drawPlans57(w, h) {
   octx.restore();
 }
 
+function drawOps(w, h) {
+  if (!showOps || !OPS || OPS_SYMBOL !== symbol || !candlesData.length) return;
+  const right = Math.max(80, w - 58);
+  const firstT = candlesData[0].time, lastT = candlesData[candlesData.length - 1].time;
+  const prec = priceFmt(candlesData[candlesData.length - 1].close).precision;
+  const boxes = [];
+  const free = b => !boxes.some(o => !(b.x2 < o.x1 || b.x1 > o.x2 || b.y2 < o.y1 || b.y1 > o.y2));
+  octx.save();
+  octx.lineJoin = 'round';
+
+  const one = (o, isOpen) => {
+    const long = String(o.side).toUpperCase() === 'LONG';
+    const col = long ? '#22d3ee' : '#fbbf24';
+    const t1 = Number(o.entry_ts) / 1000;
+    const t2 = isOpen ? lastT : Number(o.exit_ts) / 1000;
+    const pOut = Number(isOpen ? (o.mark || o.entry) : o.exit);
+    if (!Number.isFinite(t1) || !Number.isFinite(t2) || !Number.isFinite(pOut)) return;
+    if (t2 < firstT || t1 > lastT) return;                    // operación fuera de la vista
+    const x1 = chart.timeScale().timeToCoordinate(barTime(t1));
+    const x2 = chart.timeScale().timeToCoordinate(barTime(t2));
+    const y1 = candleSeries.priceToCoordinate(Number(o.entry));
+    const y2 = candleSeries.priceToCoordinate(pOut);
+    if (x1 == null || x2 == null || y1 == null || y2 == null) return;
+    const net = Number(o.net);
+    const exitCol = isOpen ? '#94a3b8' : (net >= 0 ? '#34d399' : '#f87171');
+
+    // La línea punteada de la ejecución: entrada → salida (hora y precio reales).
+    octx.setLineDash([5, 4]);
+    octx.strokeStyle = 'rgba(8,12,17,.75)'; octx.lineWidth = 3.2;
+    octx.beginPath(); octx.moveTo(x1, y1); octx.lineTo(x2, y2); octx.stroke();
+    octx.strokeStyle = col; octx.lineWidth = 1.5;
+    octx.beginPath(); octx.moveTo(x1, y1); octx.lineTo(x2, y2); octx.stroke();
+    octx.setLineDash([]);
+
+    // Nodos: entrada (lado) y salida (resultado).
+    const dot = (x, y, r, c2) => {
+      octx.fillStyle = c2;
+      octx.beginPath(); octx.arc(x, y, r, 0, Math.PI * 2); octx.fill();
+      octx.strokeStyle = 'rgba(8,12,17,.9)'; octx.lineWidth = 1.2;
+      octx.beginPath(); octx.arc(x, y, r, 0, Math.PI * 2); octx.stroke();
+    };
+    dot(x1, y1, 3.8, col);
+    dot(x2, y2, 3.2, exitCol);
+
+    // Etiquetas: fecha, hora, minuto y precio de ejecución.
+    const label = (x, y, txt, c2, above) => {
+      octx.font = '9px monospace'; octx.textBaseline = 'middle';
+      const tw = octx.measureText(txt).width + 10;
+      for (const up of (above ? [true, false] : [false, true])) {
+        let bx = x + 7;
+        if (bx + tw > right) bx = Math.max(2, x - 7 - tw);
+        const by = up ? y - 16 : y + 4;
+        const box = {x1: bx - 2, y1: by - 2, x2: bx + tw + 2, y2: by + 15};
+        if (box.y1 < 19 || box.y2 > h - 2 || !free(box)) continue;
+        boxes.push(box);
+        octx.fillStyle = 'rgba(8,12,17,.93)';
+        octx.fillRect(bx, by, tw, 13);
+        octx.strokeStyle = c2; octx.lineWidth = 1;
+        octx.strokeRect(bx, by, tw, 13);
+        octx.fillStyle = c2; octx.textAlign = 'left';
+        octx.fillText(txt, bx + 5, by + 6.5);
+        return;
+      }
+    };
+
+    if (x1 >= 4 && x1 <= right) {
+      label(x1, y1, `${long ? 'L' : 'S'} · ${opStamp(o.entry_ts)} UTC · ${fmt(o.entry, prec)}`, col, !long);
+    }
+    if (isOpen) {
+      const upnl = (pOut - Number(o.entry)) * Number(o.qty || 0) * (long ? 1 : -1);
+      label(x2, y2, `${long ? 'L' : 'S'} EN CURSO · ${fmt(pOut, prec)} · ${upnl >= 0 ? '+' : ''}${fmt(upnl, 2)} USDT`,
+            exitCol, long);
+    } else {
+      label(x2, y2, `${long ? 'L' : 'S'} SALIDA · ${opStamp(o.exit_ts)} UTC · ${fmt(o.exit, prec)} · ${net >= 0 ? '+' : ''}${fmt(net, 2)}`,
+            exitCol, long);
+    }
+  };
+
+  // Las más recientes primero: sus etiquetas tienen prioridad sobre las viejas.
+  for (const o of (OPS.closed || []).slice().reverse()) one(o, false);
+  for (const o of (OPS.open || [])) one(o, true);
+  octx.restore();
+}
+
+function barTime(tsSec) {
+  if (!candlesData.length || !Number.isFinite(tsSec)) return null;
+  const first = candlesData[0].time, last = candlesData[candlesData.length - 1].time;
+  if (tsSec <= first) return first;
+  if (tsSec >= last) return last;
+  let lo = 0, hi = candlesData.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (candlesData[mid].time <= tsSec) lo = mid; else hi = mid - 1;
+  }
+  return candlesData[lo].time;
+}
+
+function opStamp(ms) {
+  const d = new Date(Number(ms)), p = n => String(n).padStart(2, '0');
+  return `${p(d.getUTCDate())}-${p(d.getUTCMonth() + 1)} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+
 function drawPlanSpark() {
   const c = $('planSpark');
   if (!c) return;
@@ -797,7 +1010,7 @@ function renderPlan(p) {
     { k: 'sl', n: 'SL', v: p.stop },
   ].filter(r => r.v > 0 && !(r.k === 'first' && Math.abs(r.v - p.target) < 1e-9));
   rows.sort((a, b) => b.v - a.v);
-  body.innerHTML =
+  const html =
     `<div class="planhead"><span class="pside ${p.side === 1 ? 'long' : 'short'}">${p.side_label}</span>` +
     `<b>${base(p.symbol)}</b><span class="prr">R:R <b>${p.rr ? p.rr.toFixed(2) : '—'}</b></span></div>` +
     `<canvas id="planSpark" height="78"></canvas>` +
@@ -805,6 +1018,17 @@ function renderPlan(p) {
     `<div class="planmeta"><span>riesgo <b>$${fmt(p.risk, 2)}</b></span>` +
     `<span>beneficio <b>$${fmt(p.reward, 2)}</b></span>` +
     `<span>${p.phase === 'pending' ? 'límite' : 'abierta'}</span></div>`;
+  /* El HTML contiene el canvas del sparkline: reescribirlo cada 5 s destruía y
+     recreaba el canvas (parpadeo). Se conserva el nodo y sólo se repinta. */
+  if (body.__html !== html) {
+    const keep = body.querySelector('#planSpark');
+    body.__html = html;
+    body.innerHTML = html;
+    if (keep) {
+      const fresh = body.querySelector('#planSpark');
+      if (fresh && fresh !== keep) fresh.replaceWith(keep);
+    }
+  }
   drawPlanSpark();
 }
 
@@ -844,28 +1068,28 @@ function drawLiqProfile() {
 }
 
 async function loadLiquidity() {
-  poolLines.forEach(l => { try { candleSeries.removePriceLine(l); } catch (e) {} });
-  poolLines = [];
-  LIQ = null;
-  drawOverlay(); drawLiqProfile();
+  /* No se vacía el mapa antes de pedir el nuevo: el borrado+redibujado en dos
+     pasos hacía parpadear el perfil de liquidez cada 10 s. */
   try {
     const d = await fetch(`/api/liquidity?symbol=${symbol}&interval=${interval}`, {cache: 'no-store'}).then(r => r.json());
     if (!d.ok) throw new Error(d.error || 'sin datos');
+    poolLines.forEach(l => { try { candleSeries.removePriceLine(l); } catch (e) {} });
+    poolLines = [];
     LIQ = d;
     const zs = (d.zones || []).filter(z => liqTier === 'all' || String(z.tier) === liqTier);
     const age = d.ts ? Math.max(0, Math.round((Date.now() - d.ts) / 1000)) : null;
     $('liqmeta').textContent = `${d.symbol} · OI 5m · ${d.grid?.length || 0} cubos · ${d.zones?.length || 0} zonas · modelo propio` +
       (age == null ? '' : ` · hace ${age}s`);
-    $('poolstrip').innerHTML = zs.slice(0, 4).map(z =>
+    setList($('poolstrip'), zs.slice(0, 4).map(z =>
       `<span class="pool"><i style="background:${z.side === 'short' ? '#34d399' : '#f87171'}"></i>` +
       `${z.side === 'short' ? 'S' : 'L'}${z.tier}x ${liqLabel(z.from)}–${liqLabel(z.to)} · t${z.tiers || 1}</span>`).join('')
-      || 'liquidez: sin zonas cercanas';
+      || 'liquidez: sin zonas cercanas');
     $('pools').className = '';
-    $('pools').innerHTML = zs.length ? zs.slice(0, 7).map(z => {
+    setList($('pools'), zs.length ? zs.slice(0, 7).map(z => {
       const col = z.side === 'short' ? 'var(--green)' : 'var(--red)';
       return `<div class="posrow"><span style="color:${col}">${z.side === 'short' ? 'corto' : 'largo'} · ${z.tier}x · t${z.tiers || 1}</span>` +
         `<b>${liqLabel(z.from)}–${liqLabel(z.to)}</b></div>`;
-    }).join('') : '<div class="empty">sin zonas cercanas</div>';
+    }).join('') : '<div class="empty">sin zonas cercanas</div>');
     const shown = [];
     for (const z of zs.slice(0, 4)) {
       const mid = (z.from + z.to) / 2;
@@ -880,15 +1104,47 @@ async function loadLiquidity() {
     }
     drawOverlay(); drawLiqProfile();
   } catch (e) {
+    if (LIQ) { $('liqmeta').textContent = 'liquidez: último mapa válido'; return; }
     $('liqmeta').textContent = 'liquidez no disponible';
     $('pools').className = 'empty';
+    $('pools').__listSig = null;
     $('pools').textContent = 'mapa no disponible: ' + e.message;
+    $('poolstrip').__listSig = null;
     $('poolstrip').textContent = 'liquidez: error';
     drawOverlay(); drawLiqProfile();
   }
 }
 
 function pnlColor(v) { return v > 0 ? 'var(--green)' : v < 0 ? 'var(--red)' : 'var(--mut)'; }
+
+let SERVICE = {};
+
+function renderService(o) {
+  SERVICE = o.service || {};
+  for (const bot of ['bot55', 'bot56', 'bot57']) {
+    const tag = bot.slice(3);
+    const out = SERVICE[bot] === 'out';
+    const chip = $(`b${tag}svc`), card = $(`card${tag}`), btn = $(`b${tag}_svc`);
+    if (chip) {
+      chip.textContent = out ? 'FUERA DE SERVICIO' : 'EN SERVICIO';
+      chip.className = 'svc ' + (out ? 'out' : 'on');
+    }
+    if (card) card.classList.toggle('out', out);
+    if (btn) {
+      btn.textContent = out ? 'Volver a servicio' : 'Fuera de servicio';
+      btn.classList.toggle('in', out);
+    }
+    // Fuera de servicio: el servidor rechaza arrancar. Flatten y HALT siguen vivos
+    // a propósito: cerrar una posición abierta nunca debe quedar bloqueado.
+    for (const act of ['start', 'resume']) {
+      const b = $(`b${tag}_${act}`);
+      if (b) {
+        b.disabled = out;
+        b.title = out ? 'Bot fuera de servicio' : '';
+      }
+    }
+  }
+}
 
 function renderOverview(o) {
   OVER = o;
@@ -908,13 +1164,13 @@ function renderOverview(o) {
 
   const wl = o.quotes || [];
   $('watchCount').textContent = wl.length;
-  $('watchlist').innerHTML = wl.map(x => {
+  setList($('watchlist'), wl.map(x => {
     const ch = x.change;
     return `<div class="wrow ${x.symbol===symbol?'on':''}" data-sym="${x.symbol}">` +
       `<span class="wsym">${base(x.symbol)}</span>` +
       `<span class="wpx">${fmt(x.last, priceFmt(x.last).precision)}</span>` +
       `<span class="wchg" style="color:${ch>=0?'var(--green)':'var(--red)'}">${ch>=0?'+':''}${ch.toFixed(2)}%</span></div>`;
-  }).join('');
+  }).join(''));
   document.querySelectorAll('.wrow').forEach(row => row.onclick = () => {
     symbol = row.dataset.sym;
     document.querySelectorAll('.wrow').forEach(r => r.classList.toggle('on', r.dataset.sym === symbol));
@@ -953,6 +1209,7 @@ function renderOverview(o) {
   $('b56sub').textContent = b56.last_scan ? `scan ${b56.last_scan.slice(11,19)} UTC · ${b56.n} cerradas` : 'sin latido';
 
   const b57 = o.bot57 || {};
+  B57 = b57;
   const ps57 = b57.positions || [];
   const pd57 = b57.pending || [];
   const all57 = [...ps57.map(p => ({...p, kind: 'open'})), ...pd57.map(p => ({...p, kind: 'limit'}))];
@@ -965,7 +1222,22 @@ function renderOverview(o) {
   $('b57partial').textContent = ps57.length ? (ps57.some(p => p.partial) ? 'SÍ · BE' : 'NO') : '—';
   $('b57pnl').textContent = ps57.length ? (b57.upnl >= 0 ? '+' : '') + '$' + fmt(b57.upnl, 2) : '—';
   $('b57pnl').style.color = ps57.length ? pnlColor(b57.upnl) : 'var(--mut)';
-  $('b57sub').textContent = b57.alive ? `mark ${fmt(b57.mark,1)} · ${ps57.length} abierta(s) · ${pd57.length} límite(s) · hedge ${b57.hedge?'ON':'OFF'}` : 'BOT57 sin proceso';
+  const mtf = b57.mtf || {};
+  if (mtf.enabled && mtf.tfs) {
+    const ar = {up: '↑', down: '↓', lateral: '→'};
+    const chips = ['1m','15m','1h','4h','1d'].map(tf => {
+      const s = (mtf.tfs || {})[tf] || {};
+      return `${tf}<span style="opacity:.9">${ar[s.state] || '·'}</span>`;
+    }).join(' ');
+    const col = mtf.bias > 0 ? 'var(--green)' : mtf.bias < 0 ? 'var(--red)' : 'var(--mut)';
+    const sc = (mtf.score > 0 ? '+' : '') + Number(mtf.score || 0).toFixed(2);
+    setList($('b57mtf'), `<span style="color:${col}">${chips} · ${mtf.state} ${sc} · fácil: ${mtf.side}</span>`);
+  } else {
+    $('b57mtf').textContent = '—';
+  }
+  $('b57sub').textContent = b57.alive
+    ? `últ ${fmt(b57.last,1)} · mark ${fmt(b57.mark,1)} · basis ${(b57.basis_pct||0)>=0?'+':''}${fmt(b57.basis_pct||0,3)}% vs real · ${pd57.length} límite(s) · ${ps57.length} abierta(s)`
+    : 'BOT57 sin proceso';
   const exp = pd57.map(p => p.expires_ts || (p.created_ts ? p.created_ts + 30*60000 : 0)).filter(v => v > 0);
   if (exp.length) {
     const mins = Math.max(0, Math.round((Math.min(...exp) - Date.now()) / 60000));
@@ -978,19 +1250,21 @@ function renderOverview(o) {
   PLAN57_SYMBOL = b57.symbol || 'BTCUSDT';
   RANGE57 = b57.range || null;
   drawOverlay();
+  renderService(o);
 
   const al = o.alerts || [];
   $('alerts').className = al.length ? '' : 'empty';
-  $('alerts').innerHTML = al.length ? al.slice(0,6).map(a => {
+  setHTML($('alerts'), al.length ? al.slice(0,6).map(a => {
     const t = new Date(a.ts).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
     const side = a.side===1?'L':a.side===-1?'S':'—';
     return `<div class="alert"><span>${t}</span><span><b class="src">${a.src}</b> ${base(a.symbol)} ` +
       `<span class="${a.side===1?'s-long':'s-short'}">${side}</span> <b>${esc(a.reason||'')}</b></span>` +
       `<span>${a.entry?fmt(a.entry,1):''}</span></div>`;
-  }).join('') : 'sin señales recientes';
+  }).join('') : 'sin señales recientes');
 
   syncCtl('b55', !!b55.alive, !!b55.halted);
   syncCtl('b56', !!b56.alive, !!b56.halted);
+  renderManual(b57);
   renderAudit(o.audit || []);
   if (view === 'alerts') loadAlerts();
 
@@ -1007,15 +1281,75 @@ function syncCtl(prefix, alive, halted) {
   halt.dataset.action = halted ? 'resume' : 'halt';
 }
 
+/* ---- orden manual de BOT57: el botón solo encola; el bot ejecuta ---- */
+function manualQty(notional) {
+  const mark = Number(B57.mark || B57.last || 0);
+  if (!(mark > 0)) return 0;
+  // el exchange trunca a stepSize 0.001 BTC: el preview muestra lo que se envía, no lo que sale de dividir
+  return Math.floor((notional / mark) * 1000) / 1000;
+}
+
+function manualDesc(kind, side, notional) {
+  const c = B57.config || {};
+  if (kind === 'close') {
+    const p = (B57.positions || []).find(x => x.side === side) || {};
+    return `Cierra ${side} ${fmt(p.qty, 4)} BTC a mercado, cancela su stop y su TP y registra el cierre en el ledger como manual. Irreversible.`;
+  }
+  const qty = manualQty(notional);
+  const stopPct = Number(c.min_stop_pct || 0.5);
+  const risk = notional * stopPct / 100;
+  const eq = Number(c.equity || 500) || 500;
+  return `MARKET ${side} por ${notional} USDT (~${qty.toFixed(4)} BTC @ ${fmt(Number(B57.mark || 0), 1)}). `
+    + `BOT57 coloca stop y TP en el exchange en la misma pasada: nivel del mapa 100x si hay zona; `
+    + `si no, stop ${stopPct}% y TP ${Number(c.min_rr || 2)}R. Si salta el stop se pierden ≈ ${risk.toFixed(2)} USDT `
+    + `(${(risk / eq * 100).toFixed(2)}% del equity). Exige el bot en marcha y sin HALT.`;
+}
+
+function renderManual(b57) {
+  const prev = $('b57manPrev');
+  if (!prev) return;
+  const notional = Number($('b57notional').value || 0);
+  const mark = Number(b57.mark || b57.last || 0);
+  prev.textContent = mark > 0 && notional > 0
+    ? `${(Math.floor((notional / mark) * 1000) / 1000).toFixed(3)} BTC ≈ ${Math.round((Math.floor((notional / mark) * 1000) / 1000) * mark)} USDT @ ${fmt(mark, 1)}` : '—';
+  const ps = b57.positions || [];
+  const has = s => ps.some(p => String(p.side).toUpperCase() === s);
+  const why = !b57.alive ? 'BOT57 está parado: arráncalo para que la orden nazca con stop y TP'
+    : b57.halted ? 'HALT activo: reanúdalo para abrir, cerrar sigue disponible'
+    : 'este lado ya tiene posición abierta';
+  [['b57_long', 'LONG', 'open'], ['b57_short', 'SHORT', 'open'],
+   ['b57_closeL', 'LONG', 'close'], ['b57_closeS', 'SHORT', 'close']].forEach(([id, s, kind]) => {
+    const b = $(id);
+    if (!b) return;
+    const off = kind === 'open' ? (!b57.alive || !!b57.halted || has(s))
+                                : (!b57.alive || !has(s));
+    b.disabled = off;
+    b.title = off ? why : (kind === 'open' ? `abrir ${s} a mercado` : `cerrar ${s} a mercado`);
+  });
+  const st = $('b57manState');
+  const pend = b57.manual_pending, last = b57.manual;
+  if (pend && pend.id) {
+    st.style.color = 'var(--amber)';
+    st.textContent = `⏳ ${pend.kind === 'open' ? 'entrada' : 'cierre'} ${pend.side} encolada (${pend.id}) · el bot la toma en el próximo ciclo`;
+  } else if (last && last.ts) {
+    const t = new Date(last.ts).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+    st.style.color = last.ok ? 'var(--green)' : 'var(--red)';
+    st.textContent = `${last.ok ? '✔' : '✖'} ${t} · ${last.detail || ''}`;
+  } else {
+    st.style.color = 'var(--mut)';
+    st.textContent = 'sin órdenes manuales todavía';
+  }
+}
+
 function renderAudit(a) {
   const el = $('auditlog');
   if (!a.length) { el.className = 'empty'; el.textContent = 'sin acciones'; return; }
   el.className = '';
-  el.innerHTML = a.slice(0,5).map(x => {
+  setList(el, a.slice(0,5).map(x => {
     const t = new Date(x.ts).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
     return `<div class="auditrow"><span>${t}</span><span><b>${x.bot.toUpperCase()}</b> ${esc(x.action)} ` +
       `<span class="${x.ok?'ok':'bad'}">${x.ok?'ok':'error'}</span></span><span title="${esc(x.detail)}">${esc((x.detail||'').slice(0,26))}</span></div>`;
-  }).join('');
+  }).join(''));
 }
 
 const ACTION_TEXT = {
@@ -1023,13 +1357,26 @@ const ACTION_TEXT = {
   stop: ['Parar', 'Detiene el proceso. Las posiciones abiertas conservan su stop en el exchange.'],
   halt: ['Activar HALT', 'Bloquea entradas nuevas. No cierra la posición abierta.'],
   resume: ['Reanudar', 'Quita el HALT y permite entradas nuevas en el próximo ciclo.'],
-  flatten: ['Flatten', 'Cierra a mercado todas las posiciones del bot y cancela sus órdenes. Es irreversible.']
+  flatten: ['Flatten', 'Cierra a mercado todas las posiciones del bot y cancela sus órdenes. Es irreversible.'],
+  service_out: ['Fuera de servicio', 'Lo saca del servicio: escribe HALT, detiene el proceso y el DESK rechaza arrancarlo hasta que lo devuelvas a servicio.'],
+  service_in: ['Volver a servicio', 'Permite otra vez arrancar y reanudar el bot. No lo arranca por sí solo.']
 };
 
-function openConfirm(bot, action) {
-  pendingAction = {bot, action};
-  const [title, desc] = ACTION_TEXT[action] || [action, ''];
-  $('mtitle').textContent = title + ' · ' + bot.toUpperCase();
+function openConfirm(bot, action, extra) {
+  extra = extra || {};
+  pendingAction = {bot, action, ...extra};
+  let title, desc;
+  if (String(action).startsWith('manual_')) {
+    const kind = action === 'manual_open' ? 'open' : 'close';
+    title = (kind === 'open' ? 'Entrada manual' : 'Cierre manual') + ' ' + extra.side;
+    desc = manualDesc(kind, extra.side, extra.notional);
+    bot = 'BOT57';
+  } else {
+    const t = ACTION_TEXT[action] || [action, ''];
+    title = t[0];
+    desc = t[1];
+  }
+  $('mtitle').textContent = title + ' · ' + String(bot).toUpperCase();
   $('mdesc').textContent = desc;
   $('mconfirm').value = '';
   $('mgo').disabled = true;
@@ -1042,13 +1389,16 @@ function closeModal() { $('modal').hidden = true; pendingAction = null; }
 
 async function executeAction() {
   if (!pendingAction) return;
-  const {bot, action} = pendingAction;
+  const {bot, action, side, notional} = pendingAction;
   const confirm = $('mconfirm').value.trim().toUpperCase();
   if (confirm !== 'CONFIRMAR') { $('merror').textContent = 'Debes escribir CONFIRMAR'; return; }
   $('mgo').disabled = true;
+  const manual = String(action).startsWith('manual_');
   try {
-    const r = await fetch('/api/control', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({bot, action, confirm})});
+    const r = await fetch(manual ? '/api/manual' : '/api/control', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(manual
+        ? {kind: action === 'manual_open' ? 'open' : 'close', side, notional, confirm}
+        : {bot, action, confirm})});
     const d = await r.json();
     if (!d.ok) throw new Error(d.error || 'rechazado');
     closeModal();
@@ -1167,12 +1517,18 @@ async function markRead() {
 
 
 async function refreshOverview() {
+  /* Sin esto, un /api/overview lento (>5 s) se solapa con el siguiente tick y
+     las respuestas llegan desordenadas: el DOM se repinta en oleadas = titileo. */
+  if (refreshOverview._busy) return;
+  refreshOverview._busy = true;
   try {
     const o = await fetch('/api/overview', {cache: 'no-store'}).then(r => r.json());
     renderOverview(o);
   } catch (e) {
     $('connTxt').textContent = 'sin conexión';
     $('connDot').style.background = 'var(--red)';
+  } finally {
+    refreshOverview._busy = false;
   }
 }
 
@@ -1184,10 +1540,55 @@ document.querySelectorAll('.tf').forEach(btn => { btn.classList.toggle('on', btn
 
 
 document.querySelectorAll('.ctl[data-bot]').forEach(btn => btn.onclick = () => openConfirm(btn.dataset.bot, btn.dataset.action));
+/* Orden manual BOT57: los cuatro botones solo abren el modal de CONFIRMAR. */
+document.querySelectorAll('.ctl[data-man]').forEach(btn => btn.onclick = () => {
+  const notional = Number($('b57notional').value || 0);
+  openConfirm('bot57', 'manual_' + btn.dataset.man,
+              {side: btn.dataset.side, notional});
+});
+if ($('b57notional')) $('b57notional').oninput = () => renderManual(B57);
 $('mcancel').onclick = closeModal;
 $('mgo').onclick = executeAction;
 $('mconfirm').oninput = () => { $('mgo').disabled = $('mconfirm').value.trim().toUpperCase() !== 'CONFIRMAR'; };
 $('mconfirm').onkeydown = e => { if (e.key === 'Enter' && !$('mgo').disabled) executeAction(); };
+
+/* Botón "Fuera de servicio": la acción depende del estado vigente, no del HTML. */
+document.querySelectorAll('.ctl[data-svc]').forEach(btn => btn.onclick = () => {
+  const bot = btn.dataset.bot;
+  openConfirm(bot, SERVICE[bot] === 'out' ? 'service_in' : 'service_out');
+});
+
+/* Plegar (–) y maximizar (⛶) cada tarjeta de bot; el plegado se recuerda. */
+const CARDSTATE = (() => {
+  try { return JSON.parse(localStorage.getItem('desk.cards') || '{}'); } catch { return {}; }
+})();
+
+function applyCardState(card) {
+  card.classList.toggle('min', !!CARDSTATE[card.id]);
+  card.querySelector('[data-cardact="min"]').textContent = CARDSTATE[card.id] ? '+' : '–';
+}
+
+document.querySelectorAll('.card.bot').forEach(card => {
+  applyCardState(card);
+  card.querySelectorAll('[data-cardact]').forEach(btn => btn.onclick = ev => {
+    ev.stopPropagation();
+    const id = btn.dataset.card, el = $(id);
+    if (btn.dataset.cardact === 'min') {
+      CARDSTATE[id] = !CARDSTATE[id];
+      localStorage.setItem('desk.cards', JSON.stringify(CARDSTATE));
+      applyCardState(el);
+    } else {
+      const already = el.classList.contains('max');
+      document.querySelectorAll('.card.bot.max').forEach(x => x.classList.remove('max'));
+      if (!already) el.classList.add('max');
+      el.scrollIntoView({block: 'nearest'});
+    }
+  });
+});
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') document.querySelectorAll('.card.bot.max').forEach(x => x.classList.remove('max'));
+});
 $('modal').onclick = e => { if (e.target === $('modal')) closeModal(); };
 
 
@@ -1205,7 +1606,7 @@ function allTemplates() {
   return {...BUILTIN_TPL, ...saved};
 }
 function saveWorkspace() {
-  localStorage.setItem('desk.workspace', JSON.stringify({symbol, interval, viewBars, ema:showEma, don:showDon, layout, secondaries: secondaries.map(s => ({symbol:s.symbol, interval:s.interval})), liq:showLiq, liqTier, liqUnit}));
+  localStorage.setItem('desk.workspace', JSON.stringify({symbol, interval, viewBars, ema:showEma, don:showDon, layout, secondaries: secondaries.map(s => ({symbol:s.symbol, interval:s.interval})), liq:showLiq, liqTier, liqUnit, ops:showOps}));
 }
 function syncTf() {
   document.querySelectorAll('.tf').forEach(b => b.classList.toggle('on', b.dataset.tf === interval));
@@ -1247,6 +1648,7 @@ document.querySelectorAll('.drawbtn').forEach(b => b.onclick = () => setTool(b.d
 $('drawClear').onclick = () => { drawings = []; pendingDraw = null; saveDrawings(); drawOverlay(); setTool('cursor'); };
 $('indEma').onclick = () => { showEma = !showEma; applyIndicators(); saveWorkspace(); };
 $('indDon').onclick = () => { showDon = !showDon; applyIndicators(); saveWorkspace(); };
+$('opsToggle').onclick = () => { showOps = !showOps; $('opsToggle').classList.toggle('on', showOps); saveWorkspace(); drawOverlay(); };
 $('liqToggle').onclick = () => {
   showLiq = !showLiq;
   $('liqToggle').classList.toggle('on', showLiq);
@@ -1321,6 +1723,7 @@ syncTf();
 $('liqTier').value = liqTier;
 $('liqUnit').textContent = liqUnit;
 $('liqToggle').classList.toggle('on', showLiq);
+$('opsToggle').classList.toggle('on', showOps);
 if (QP.get('layout')) layout = QP.get('layout');
 setLayout(layout);
 
@@ -1333,5 +1736,10 @@ if (QP.get('view')) switchView(QP.get('view'));
   await refreshOverview();
   await loadChart(true);
   setInterval(refreshOverview, 5000);
-  setInterval(() => loadChart(false), 10000);
+  setInterval(() => {
+    /* Igual que el overview: no solapar dos cargas del gráfico. */
+    if (loadChart._busy) return;
+    loadChart._busy = true;
+    loadChart(false).finally(() => { loadChart._busy = false; });
+  }, 10000);
 })();

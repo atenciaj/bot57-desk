@@ -14,7 +14,7 @@ las claves viven solo en el servidor.
 - Consola:
 
 ```bash
-cd C:\Users\joseg\HERMES\DESK
+cd C:\Users\joseg\AppData\Local\hermes\profiles\quant\workspace\BOT-PROYECTO\DESK
 python serve.py --port 8766
 ```
 

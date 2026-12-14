@@ -6,7 +6,7 @@
 </head><body>
 <div class="head">
   <div class="brand"><div class="logo">BD</div><div><b>BOT DESK</b><small>BOT55 · BOT56 · BOT57</small></div></div>
-  <div class="symbolbox"><span id="symName">BTCUSDT</span><span id="symPrice">—</span><span id="symChg">—</span></div>
+  <div class="symbolbox"><span id="symName">BTCUSDT</span><span id="symPrice">—</span><span id="symChg">—</span><span class="ventag" title="Velas, quotes y señales: precio del venue de ejecución (testnet). La línea MARK es el precio de marca, que dispara stops y liquidaciones.">TESTNET</span></div>
   <div class="tfbar" id="tfbar">
     <button class="tf" data-tf="1m">1m</button><button class="tf" data-tf="5m">5m</button><button class="tf on" data-tf="15m">15m</button>
     <button class="tf" data-tf="1h">1h</button><button class="tf" data-tf="4h">4h</button>
@@ -60,6 +60,7 @@
         <span class="tsep"></span>
         <button class="tbtn on" id="indEma">EMA</button>
         <button class="tbtn on" id="indDon">Donchian</button>
+        <button class="tbtn on" id="opsToggle" title="Operaciones ejecutadas: L/S en la entrada y línea punteada hasta la salida (hora y precio)">Ops L/S</button>
         <span class="tsep"></span>
         <span class="tlabel">LIQ</span>
         <button class="tbtn on" id="liqToggle">Mapa</button>
@@ -94,8 +95,14 @@
   </main>
   <aside class="right">
     <div class="rbar"><span>PANEL</span><button class="hidebtn" id="rightHide" title="Ocultar panel ( ] )">›</button></div>
-    <div class="card">
-      <div class="chead"><span class="dot" id="b55dot"></span><b>BOT55</b><span class="tag">TESTNET · 4H</span></div>
+    <div class="card bot" id="card55" data-bot="bot55">
+      <div class="chead">
+        <span class="dot" id="b55dot"></span><b>BOT55</b><span class="tag">TESTNET · 4H</span>
+        <span class="svc" id="b55svc">—</span>
+        <button class="iconbtn" data-card="card55" data-cardact="min" title="Minimizar BOT55">–</button>
+        <button class="iconbtn" data-card="card55" data-cardact="max" title="Maximizar BOT55">⛶</button>
+      </div>
+      <div class="cbody">
       <div class="kv"><span>estado</span><b id="b55state">—</b></div>
       <div class="kv"><span>equity virtual</span><b id="b55eq">$500.00</b></div>
       <div class="kv"><span>riesgo / op</span><b id="b55risk">—</b></div>
@@ -107,10 +114,18 @@
         <button class="ctl" id="b55_stop" data-bot="bot55" data-action="stop">Parar</button>
         <button class="ctl warn" id="b55_halt" data-bot="bot55" data-action="halt">HALT</button>
         <button class="ctl danger" id="b55_flat" data-bot="bot55" data-action="flatten">Flatten</button>
+        <button class="ctl svcbtn" id="b55_svc" data-bot="bot55" data-svc="1">Fuera de servicio</button>
+      </div>
       </div>
     </div>
-    <div class="card">
-      <div class="chead"><span class="dot" id="b56dot"></span><b>BOT56</b><span class="tag">TESTNET · 5M</span></div>
+    <div class="card bot" id="card56" data-bot="bot56">
+      <div class="chead">
+        <span class="dot" id="b56dot"></span><b>BOT56</b><span class="tag">TESTNET · 5M</span>
+        <span class="svc" id="b56svc">—</span>
+        <button class="iconbtn" data-card="card56" data-cardact="min" title="Minimizar BOT56">–</button>
+        <button class="iconbtn" data-card="card56" data-cardact="max" title="Maximizar BOT56">⛶</button>
+      </div>
+      <div class="cbody">
       <div class="kv"><span>estado</span><b id="b56state">—</b></div>
       <div class="kv"><span>equity testnet</span><b id="b56eq">$500.00</b></div>
       <div class="kv"><span>pnl total</span><b id="b56pnl">$0.00</b></div>
@@ -122,17 +137,47 @@
         <button class="ctl" id="b56_stop" data-bot="bot56" data-action="stop">Parar</button>
         <button class="ctl warn" id="b56_halt" data-bot="bot56" data-action="halt">HALT</button>
         <button class="ctl danger" id="b56_flat" data-bot="bot56" data-action="flatten">Flatten</button>
+        <button class="ctl svcbtn" id="b56_svc" data-bot="bot56" data-svc="1">Fuera de servicio</button>
+      </div>
       </div>
     </div>
-    <div class="card">
-      <div class="chead"><span class="dot" id="b57dot"></span><b>BOT57</b><span class="tag">TESTNET · HEDGE · 5M</span></div>
+    <div class="card bot" id="card57" data-bot="bot57">
+      <div class="chead">
+        <span class="dot" id="b57dot"></span><b>BOT57</b><span class="tag">TESTNET · HEDGE · 5M</span>
+        <span class="svc" id="b57svc">—</span>
+        <button class="iconbtn" data-card="card57" data-cardact="min" title="Minimizar BOT57">–</button>
+        <button class="iconbtn" data-card="card57" data-cardact="max" title="Maximizar BOT57">⛶</button>
+      </div>
+      <div class="cbody">
       <div class="kv"><span>estado</span><b id="b57state">—</b></div>
       <div class="kv"><span>posición</span><b id="b57pos">—</b></div>
       <div class="kv"><span>entrada</span><b id="b57entry">—</b></div>
       <div class="kv"><span>stop / target</span><b id="b57levels">—</b></div>
       <div class="kv"><span>parcial</span><b id="b57partial">—</b></div>
       <div class="kv"><span>pnl abierto</span><b id="b57pnl">—</b></div>
+      <div class="kv"><span>contexto MTF</span><b id="b57mtf">—</b></div>
       <div class="sub" id="b57sub">—</div>
+      <div class="ctlrow">
+        <button class="ctl" id="b57_start" data-bot="bot57" data-action="start">Iniciar</button>
+        <button class="ctl" id="b57_stop" data-bot="bot57" data-action="stop">Parar</button>
+        <button class="ctl svcbtn" id="b57_svc" data-bot="bot57" data-svc="1">Fuera de servicio</button>
+      </div>
+      <div class="manbox">
+        <div class="manhead"><span>ORDEN MANUAL</span><span class="tag">MARKET</span></div>
+        <div class="manrow">
+          <input id="b57notional" type="number" min="50" max="500" step="10" value="100" title="Tamaño de la entrada en USDT de notional">
+          <span class="munit">USDT</span>
+          <span id="b57manPrev">—</span>
+        </div>
+        <div class="ctlrow">
+          <button class="ctl manlong" id="b57_long" data-man="open" data-side="LONG">LONG</button>
+          <button class="ctl manshort" id="b57_short" data-man="open" data-side="SHORT">SHORT</button>
+          <button class="ctl warn" id="b57_closeL" data-man="close" data-side="LONG">Cerrar L</button>
+          <button class="ctl warn" id="b57_closeS" data-man="close" data-side="SHORT">Cerrar S</button>
+        </div>
+        <div class="sub" id="b57manState">—</div>
+      </div>
+      </div>
     </div>
     <div class="card plan">
       <div class="chead"><b>Plan BOT56</b><span class="tag" id="planTag">—</span></div>
