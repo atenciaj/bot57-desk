@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -56,7 +57,11 @@ MANUAL_RESULT = BOT57 / "state" / "manual_result.json"
 MANUAL_MAX_NOTIONAL = 500.0
 MANUAL_MIN_NOTIONAL = 50.0
 MARKET = "https://fapi.binance.com"
-TRADE = "https://testnet.binancefuture.com"
+# El venue de ejecución puede ser el testnet clásico o Binance Demo Trading
+# (demo-fapi). Manda la misma variable que usa el bot, para que el panel y el
+# bucle hablen con la misma cuenta.
+TRADE = (os.environ.get("BINANCE_FUTURES_BASE_BOT57")
+         or "https://testnet.binancefuture.com").rstrip("/")
 PORT = 8766
 AUDIT = ROOT / "state" / "audit.log"
 ALERTS = ROOT / "state" / "alerts.json"
@@ -69,6 +74,7 @@ OPS_CSV = BOT57 / "state" / "operaciones.csv"
 OPS_LOCK = threading.Lock()
 OPS_REFRESH = {"last": 0.0}
 _PROC_CACHE: dict = {}
+_OFF = {"ts": 0.0, "ms": 0}
 
 
 def run_quiet(args, timeout=10):
@@ -153,6 +159,29 @@ def venue_basis(symbol: str = "BTCUSDT") -> float:
     return (ven / real) if real > 0 and ven > 0 else 1.0
 
 
+def server_offset() -> int:
+    """Desfase reloj-VM vs venue, en ms (caché 5 min).
+
+    Este contenedor puede ir decenas de segundos atrasado respecto a Binance; sin
+    corregirlo, toda petición firmada muere con -1021 (timestamp fuera de
+    recvWindow) aunque la clave sea válida. El bot ya lo compensa con el suyo.
+    """
+    now = time.time()
+    if now - _OFF["ts"] < 300:
+        return int(_OFF["ms"])
+    try:
+        t0 = time.time() * 1000
+        with urllib.request.urlopen(f"{TRADE}/fapi/v1/time", timeout=8) as resp:
+            srv = json.load(resp).get("serverTime")
+        t1 = time.time() * 1000
+        if srv:
+            _OFF["ms"] = int(srv - (t0 + t1) / 2)
+    except Exception:  # noqa: BLE001
+        pass
+    _OFF["ts"] = now
+    return int(_OFF["ms"])
+
+
 def signed(path: str, params: dict | None = None, method: str = "GET"):
     load_env()
     key = os.environ.get("BINANCE_TESTNET_KEY", "")
@@ -160,8 +189,8 @@ def signed(path: str, params: dict | None = None, method: str = "GET"):
     if not key or not secret:
         return None
     p = dict(params or {})
-    p["timestamp"] = int(time.time() * 1000)
-    p["recvWindow"] = 5000
+    p["timestamp"] = int(time.time() * 1000) + server_offset()
+    p["recvWindow"] = 10000
     qs = urllib.parse.urlencode(p)
     sig = hmac.new(secret.encode(), qs.encode(), hashlib.sha256).hexdigest()
     body = f"{qs}&signature={sig}"
@@ -642,6 +671,15 @@ def proc_alive(pid: int, image_hint: str = "") -> bool:
     if hit and time.time() - hit[1] < 8:
         return hit[0]
     ok = False
+    if os.name != "nt":
+        # En Linux no existe tasklist: el cmdline de /proc dice qué proceso es.
+        try:
+            cmd = Path(f"/proc/{int(pid)}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "ignore")
+            ok = bool(cmd.strip()) and ((not image_hint) or image_hint.lower() in cmd.lower())
+        except Exception:  # noqa: BLE001
+            ok = False
+        _PROC_CACHE[key] = (ok, time.time())
+        return ok
     try:
         out = run_quiet(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], timeout=5)
         for line in out.splitlines():
@@ -720,6 +758,10 @@ def _bot57_open_positions() -> int:
 
 
 def start_bot57() -> str:
+    try:
+        (BOT57 / "state" / "WATCH_OFF").unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
     pid = bot57_pid()
     if pid and proc_alive(pid, "python"):
         return f"BOT57 ya activo (pid {pid})"
@@ -737,12 +779,29 @@ def start_bot57() -> str:
 
 
 def stop_bot57() -> str:
+    # Marca para el vigilante 24/7: parada deliberada, no relanzar.
+    try:
+        (BOT57 / "state").mkdir(parents=True, exist_ok=True)
+        (BOT57 / "state" / "WATCH_OFF").write_text("parada manual desde BOT DESK\n", encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
     pid = bot57_pid()
     if not pid or not proc_alive(pid, "python"):
         (BOT57 / "state" / "testnet57.pid").unlink(missing_ok=True)
         return "BOT57 ya estaba detenido"
     npos = _bot57_open_positions()
-    run_quiet(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=15)
+    if os.name == "nt":
+        run_quiet(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=15)
+    else:
+        # POSIX: taskkill no existe aquí; SIGTERM y, si no cede, SIGKILL.
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(int(pid), sig)
+            except OSError:
+                break
+            time.sleep(2.0)
+            if not proc_alive(pid):
+                break
     # taskkill /F se salta el finally del bot: hay que dejar el estado a mano o
     # el panel muestra «loop: true» y una posición que ya nadie gestiona.
     (BOT57 / "state" / "testnet57.pid").unlink(missing_ok=True)
