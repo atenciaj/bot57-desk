@@ -656,11 +656,13 @@ function drawHeatgrid(w, h) {
 
 async function loadHeat(force) {
   if (!showHeat) return;
-  if (!force && HEAT && HEAT.symbol === symbol && Date.now() - heatAt < 60000) return;
+  const key = symbol + '|' + liqTier;
+  if (!force && HEAT && HEAT._key === key && Date.now() - heatAt < 60000) return;
   try {
-    const d = await fetch(`/api/heat?symbol=${symbol}&bars=288`, {cache: 'no-store'}).then(r => r.json());
+    const d = await fetch(`/api/heat?symbol=${symbol}&bars=288&tier=${encodeURIComponent(liqTier)}`,
+                          {cache: 'no-store'}).then(r => r.json());
     if (!d.ok) throw new Error(d.error || 'sin datos');
-    HEAT = d; heatAt = Date.now();
+    d._key = key; HEAT = d; heatAt = Date.now();
   } catch (e) { /* se conserva el heatmap anterior */ }
   drawOverlay();
 }
@@ -1733,7 +1735,7 @@ $('liqToggle').onclick = () => {
   $('liqToggle').classList.toggle('on', showLiq);
   drawOverlay();
 };
-$('liqTier').onchange = () => { liqTier = $('liqTier').value; loadLiquidity(); };
+$('liqTier').onchange = () => { liqTier = $('liqTier').value; loadLiquidity(); if (showHeat) loadHeat(true); };
 $('liqUnit').onclick = () => {
   liqUnit = liqUnit === '#' ? '%' : '#';
   $('liqUnit').textContent = liqUnit;
