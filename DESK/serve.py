@@ -49,7 +49,14 @@ def _resolve(*candidatos: Path) -> Path:
     return candidatos[0]
 
 
-BOT55 = _resolve(_ARBOL / "BOT55", PROYECTO / "BOT55", PROYECTO / "BOT")
+# BOT55 se reemplazó por BOT55AI (bot Q-Learning con web propia). Se busca
+# Bot55AI junto al DESK/repo y, solo si no existe, se cae al BOT55 antiguo.
+BOT55 = _resolve(
+    _ARBOL / "Bot55AI", _ARBOL / "BOT55AI",
+    PROYECTO / "Bot55AI", PROYECTO / "BOT55AI",
+    ROOT / "Bot55AI", ROOT / "BOT55AI",
+    _ARBOL / "BOT55", PROYECTO / "BOT55", PROYECTO / "BOT",
+)
 BOT56 = _resolve(_ARBOL / "BOT56", PROYECTO / "BOT56", PROYECTO / "BOTS" / "BOT56")
 BOT57 = _resolve(_ARBOL / "BOT57", PROYECTO / "BOT57", PROYECTO / "BOTS" / "BOT57")
 MANUAL_CMD = BOT57 / "state" / "manual_order.json"
@@ -209,7 +216,78 @@ def signed(path: str, params: dict | None = None, method: str = "GET"):
         return None
 
 
+def _bot55_is_ai() -> bool:
+    """True si la carpeta resuelta es Bot55AI (bot55ai.py + config.json)."""
+    return (BOT55 / "bot55ai.py").exists() and (BOT55 / "config.json").exists()
+
+
+def bot55_signals(limit: int = 10, symbol: str | None = None) -> list[dict]:
+    """Operaciones cerradas de BOT55/BOT55AI como señales para el DESK."""
+    if _bot55_is_ai():
+        rows: list[dict] = []
+        try:
+            lines = (BOT55 / "state" / "trades.jsonl").read_text(
+                encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            lines = []
+        for ln in lines[-max(limit, 50):]:
+            try:
+                t = json.loads(ln)
+            except Exception:
+                continue
+            sym = str(t.get("symbol") or "BTCUSDT").upper()
+            if symbol and sym != symbol.upper():
+                continue
+            side = 1 if str(t.get("side") or "").upper() == "LONG" else -1
+            reason = str(t.get("reason") or "")
+            reg = str(t.get("regime") or "")
+            rows.append({
+                "ts": int(t.get("ts") or 0), "symbol": sym, "side": side,
+                "entry": float(t.get("entry") or 0),
+                "stop": float(t.get("sl") or t.get("stop") or 0),
+                "tp": float(t.get("tp") or 0), "gate": "ok",
+                "reason": (reason + (" · " + reg if reg else "")).strip(),
+            })
+        rows.sort(key=lambda r: -r["ts"])
+        return rows[:limit]
+    try:
+        con = sqlite3.connect(f"file:{BOT55 / 'state' / 'ledger.db'}?mode=ro", uri=True, timeout=2)
+        con.row_factory = sqlite3.Row
+        if symbol:
+            cur = con.execute(
+                "select ts,symbol,side,entry,stop,tp,gate,reason from signals "
+                "where symbol=? and gate='ok' and side!=0 order by id desc limit ?",
+                (symbol, limit))
+        else:
+            cur = con.execute(
+                "select ts,symbol,side,entry,stop,tp,gate,reason from signals "
+                "where gate='ok' and side!=0 order by id desc limit ?", (limit,))
+        rows = [dict(x) for x in cur.fetchall()]
+        con.close()
+        return rows
+    except Exception:
+        return []
+
+
 def bot55_config() -> dict:
+    if _bot55_is_ai():
+        try:
+            cfg = json.loads((BOT55 / "config.json").read_text(encoding="utf-8"))
+        except Exception:
+            cfg = {}
+        sym = str(cfg.get("symbol") or "BTCUSDT").upper()
+        base = sym[:-4] if sym.endswith("USDT") else sym
+        st = _load(BOT55 / "state" / "status.json", {}) or {}
+        equity = st.get("equity")
+        if equity is None:
+            equity = cfg.get("equity", 1000.0)
+        limits = {
+            "equity_virtual": float(equity),
+            "risk_pct": float(cfg.get("risk_per_trade_pct") or 0.5) / 100.0,
+            "symbol": sym, "interval": cfg.get("interval"),
+            "mode": cfg.get("mode"), "magic": cfg.get("magic"), "ai": True,
+        }
+        return {"limits": limits, "symbols": [base]}
     try:
         limits = json.loads((BOT55 / "config" / "limits.json").read_text())
         universe = json.loads((BOT55 / "config" / "universe.json").read_text())
@@ -219,6 +297,35 @@ def bot55_config() -> dict:
 
 
 def bot55() -> dict:
+    if _bot55_is_ai():
+        st = _load(BOT55 / "state" / "status.json", {}) or {}
+        cfg = bot55_config()
+        ts_ms = int(st.get("ts") or 0)
+        if not ts_ms:
+            try:
+                ts_ms = int((BOT55 / "state" / "heartbeat").read_text().strip()) * 1000
+            except Exception:
+                ts_ms = 0
+        age = (time.time() * 1000 - ts_ms) / 1000 if ts_ms else 99999
+        pid = 0
+        try:
+            pid = int((BOT55 / "state" / "bot.pid").read_text().strip())
+        except Exception:
+            pass
+        alive = bool(pid and proc_alive(pid, "python")) and age < 180
+        halted = bool(st.get("paused")) or (BOT55 / "state" / "HALT").exists()
+        iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts_ms / 1000)) if ts_ms else ""
+        return {
+            "alive": alive, "age": int(age), "halted": halted, "iso": iso,
+            "pid": pid or (st.get("pid") if alive else None),
+            "symbols": cfg["symbols"], "limits": cfg["limits"],
+            "signals": bot55_signals(10), "last_scan_iso": iso,
+            "paused": bool(st.get("paused")), "pause_reason": st.get("pause_reason"),
+            "mode": st.get("mode"), "trades": st.get("trades"),
+            "win_rate": st.get("win_rate"), "regime": st.get("regime"),
+            "state": st.get("state"), "epsilon": st.get("epsilon"),
+            "q_nonzero": st.get("q_nonzero"),
+        }
     try:
         hb = json.loads((BOT55 / "state" / "heartbeat.json").read_text())
     except Exception:
@@ -482,7 +589,7 @@ def overview() -> dict:
     q = cached("quotes", 15, quotes)
     alerts = []
     for s in b55.get("signals", [])[:6]:
-        alerts.append({"ts": s["ts"], "src": "BOT55", "symbol": s["symbol"],
+        alerts.append({"ts": s["ts"], "src": "BOT55AI", "symbol": s["symbol"],
                        "side": s["side"], "reason": s.get("reason") or s.get("gate"),
                        "entry": s.get("entry")})
     for s in b56.get("signals", [])[:6]:
@@ -542,26 +649,18 @@ def markers(symbol: str, interval: str, candles_data: list[dict]) -> list[dict]:
                 hi = mid - 1
         return times[lo]
     out = []
-    if symbol != "BTCUSDT":
-        try:
-            con = sqlite3.connect(f"file:{BOT55 / 'state' / 'ledger.db'}?mode=ro", uri=True, timeout=2)
-            con.row_factory = sqlite3.Row
-            rows = con.execute(
-                "select ts,symbol,side,entry,stop,tp,reason from signals "
-                "where symbol=? and gate='ok' and side!=0 order by id desc limit 40", (symbol,)).fetchall()
-            con.close()
-        except Exception:
-            rows = []
+    if symbol != "BTCUSDT" or _bot55_is_ai():
+        rows = bot55_signals(40, symbol)
         for r in rows:
-            tm = snap(int(r["ts"]))
+            tm = snap(int(r.get("ts") or 0))
             if tm is None:
                 continue
-            side = int(r["side"] or 0)
+            side = int(r.get("side") or 0)
             if side == 0:
                 continue
             out.append({"time": tm, "position": "belowBar" if side == 1 else "aboveBar",
                         "color": "#22d3ee", "shape": "arrowUp" if side == 1 else "arrowDown",
-                        "text": "55 " + ("L" if side == 1 else "S")})
+                        "text": ("55AI " if _bot55_is_ai() else "55 ") + ("L" if side == 1 else "S")})
     if symbol == "BTCUSDT":
         try:
             con = sqlite3.connect(f"file:{BOT56 / 'state' / 'ledger.db'}?mode=ro", uri=True, timeout=2)
@@ -931,6 +1030,19 @@ def stop_bot57() -> str:
 
 
 def start_bot55() -> str:
+    if _bot55_is_ai():
+        pid = 0
+        try:
+            pid = int((BOT55 / "state" / "bot.pid").read_text().strip())
+        except Exception:
+            pass
+        if pid and proc_alive(pid, "python"):
+            return f"BOT55AI ya activo (pid {pid})"
+        (BOT55 / "state").mkdir(parents=True, exist_ok=True)
+        p = run_hidden([sys.executable, "-u", str(BOT55 / "bot55ai.py"),
+                        "--config", str(BOT55 / "config.json")],
+                       BOT55, "bot55.out")
+        return f"BOT55AI iniciado (pid {p})"
     hb = {}
     try:
         hb = json.loads((BOT55 / "state" / "heartbeat.json").read_text())
@@ -945,6 +1057,28 @@ def start_bot55() -> str:
 
 
 def stop_bot55() -> str:
+    if _bot55_is_ai():
+        pid = 0
+        try:
+            pid = int((BOT55 / "state" / "bot.pid").read_text().strip())
+        except Exception:
+            pass
+        if not pid or not proc_alive(pid, "python"):
+            (BOT55 / "state" / "bot.pid").unlink(missing_ok=True)
+            return "BOT55AI ya estaba detenido"
+        if os.name == "nt":
+            run_quiet(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=15)
+        else:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.kill(int(pid), sig)
+                except OSError:
+                    break
+                time.sleep(2.0)
+                if not proc_alive(pid):
+                    break
+        (BOT55 / "state" / "bot.pid").unlink(missing_ok=True)
+        return f"BOT55AI detenido (pid {pid})"
     hb = {}
     try:
         hb = json.loads((BOT55 / "state" / "heartbeat.json").read_text())
@@ -1020,7 +1154,7 @@ def flatten_bot55() -> str:
         r = signed("/fapi/v1/order", {"symbol": sym, "side": side, "type": "MARKET",
                                       "quantity": f"{qty:.{dec}f}", "reduceOnly": "true"}, "POST")
         done.append(f"{sym} {qty:.{dec}f} {'cerrada' if r else 'error'}")
-    return "BOT55: " + (", ".join(done) if done else "sin posiciones abiertas")
+    return ("BOT55AI: " if _bot55_is_ai() else "BOT55: ") + (", ".join(done) if done else "sin posiciones abiertas")
 
 
 def do_control(payload: dict, origin: str, remote: str) -> dict:
@@ -1251,7 +1385,7 @@ def evaluate_alerts(o: dict) -> None:
         if s55 and int(s55.get("ts") or 0) != int(st.get("last_sig55") or 0):
             st["last_sig55"] = int(s55.get("ts") or 0)
             if int(s55.get("side") or 0) != 0:
-                emit("info", "BOT55", "Nueva señal BOT55",
+                emit("info", "BOT55AI", "Nueva señal BOT55AI",
                      f"{s55.get('symbol')} {'LONG' if s55.get('side')==1 else 'SHORT'} · {s55.get('reason') or ''}",
                      f"sig55:{s55.get('ts')}")
         if s56 and int(s56.get("ts") or 0) != int(st.get("last_sig56") or 0):
@@ -1261,14 +1395,14 @@ def evaluate_alerts(o: dict) -> None:
                      f"BTCUSDT {'LONG' if s56.get('side')==1 else 'SHORT'} · score {s56.get('score')} · {s56.get('mode')}",
                      f"sig56:{s56.get('ts')}")
         # estados
-        for src, val, key, label in (("BOT55", bool(b55.get("alive")), "b55_alive", "BOT55"),
+        for src, val, key, label in (("BOT55AI", bool(b55.get("alive")), "b55_alive", "BOT55AI"),
                                      ("BOT56", bool(b56.get("alive")), "b56_alive", "BOT56")):
             if val != bool(st.get(key)):
                 st[key] = val
                 emit("info" if val else "critical", src,
                      f"{label} {'arrancado' if val else 'detenido'}",
                      "El loop está activo." if val else "El loop no responde.", f"{key}:{val}", 60)
-        for src, val, key, label in (("BOT55", bool(b55.get("halted")), "b55_halted", "BOT55"),
+        for src, val, key, label in (("BOT55AI", bool(b55.get("halted")), "b55_halted", "BOT55AI"),
                                      ("BOT56", bool(b56.get("halted")), "b56_halted", "BOT56")):
             if val != bool(st.get(key)):
                 st[key] = val
@@ -1279,7 +1413,7 @@ def evaluate_alerts(o: dict) -> None:
         # staleness
         if b55.get("alive") and int(b55.get("age") or 0) > stale:
             if not st.get("stale55"):
-                emit("warn", "BOT55", "BOT55 sin latido", f"Último heartbeat hace {b55.get('age')} s.", "stale55", stale)
+                emit("warn", "BOT55AI", "BOT55AI sin latido", f"Último heartbeat hace {b55.get('age')} s.", "stale55", stale)
             st["stale55"] = True
         else:
             st["stale55"] = False
@@ -1302,7 +1436,7 @@ def evaluate_alerts(o: dict) -> None:
         # posiciones BOT55
         if pos55 != int(st.get("b55_pos") or 0):
             st["b55_pos"] = pos55
-            emit("info", "BOT55", "Cambio de posiciones BOT55", f"Posiciones abiertas: {pos55}.", f"b55pos:{pos55}:{now//60000}", 300)
+            emit("info", "BOT55AI", "Cambio de posiciones BOT55AI", f"Posiciones abiertas: {pos55}.", f"b55pos:{pos55}:{now//60000}", 300)
         # pérdida diaria / drawdown BOT56
         day = time.strftime("%Y-%m-%d", time.gmtime())
         if st.get("day") != day:
@@ -1321,14 +1455,39 @@ def pnl_data(bot: str, days: int = 90) -> dict:
     cutoff = int((time.time() - days * 86400) * 1000)
     rows = []
     open_pnl = None
+    initial = 500.0
     try:
         if bot == "bot55":
-            con = sqlite3.connect(f"file:{BOT55 / 'state' / 'ledger.db'}?mode=ro", uri=True, timeout=2)
-            con.row_factory = sqlite3.Row
-            q = ("select exit_ts as ts, symbol, side, entry, exit, qty, pnl, reason "
-                 "from trades where exit_ts>=? order by exit_ts",)
-            rows = [dict(x) for x in con.execute(*q, (cutoff,))]
-            con.close()
+            if _bot55_is_ai():
+                initial = float((_load(BOT55 / "config.json", {}) or {}).get("equity") or 1000.0)
+                try:
+                    for ln in (BOT55 / "state" / "trades.jsonl").read_text(
+                            encoding="utf-8", errors="ignore").splitlines():
+                        try:
+                            t = json.loads(ln)
+                        except Exception:
+                            continue
+                        ts = int(t.get("ts") or 0)
+                        if ts < cutoff:
+                            continue
+                        side = 1 if str(t.get("side") or "").upper() == "LONG" else -1
+                        rows.append({"ts": ts, "symbol": t.get("symbol", "BTCUSDT"),
+                                     "side": side, "entry": float(t.get("entry") or 0),
+                                     "exit": float(t.get("exit") or 0),
+                                     "qty": float(t.get("qty") or 0),
+                                     "pnl": float(t.get("pnl") or 0),
+                                     "reason": t.get("reason", "")})
+                except Exception:
+                    rows = []
+                st55 = _load(BOT55 / "state" / "status.json", {}) or {}
+                open_pnl = float(st55.get("open_pnl") or 0)
+            else:
+                con = sqlite3.connect(f"file:{BOT55 / 'state' / 'ledger.db'}?mode=ro", uri=True, timeout=2)
+                con.row_factory = sqlite3.Row
+                q = ("select exit_ts as ts, symbol, side, entry, exit, qty, pnl, reason "
+                     "from trades where exit_ts>=? order by exit_ts",)
+                rows = [dict(x) for x in con.execute(*q, (cutoff,))]
+                con.close()
         elif bot == "bot57":
             st = _load(BOT57 / "state" / "live.json", {})
             for t in st.get("trades", []):
@@ -1360,7 +1519,7 @@ def pnl_data(bot: str, days: int = 90) -> dict:
     losses = [x for x in rows if float(x.get("pnl") or 0) <= 0]
     gw = sum(float(x["pnl"]) for x in wins)
     gl = abs(sum(float(x["pnl"]) for x in losses))
-    eq, peak, mdd = 500.0, 500.0, 0.0
+    eq, peak, mdd = initial, initial, 0.0
     daily: dict[str, float] = {}
     for x in rows:
         p = float(x.get("pnl") or 0)
@@ -1370,7 +1529,7 @@ def pnl_data(bot: str, days: int = 90) -> dict:
         peak = max(peak, eq)
         mdd = max(mdd, (peak - eq) / peak if peak else 0)
     series = []
-    eqd = 500.0
+    eqd = initial
     for d in sorted(daily):
         eqd += daily[d]
         series.append({"date": d, "pnl": round(daily[d], 2), "equity": round(eqd, 2)})
@@ -1382,7 +1541,7 @@ def pnl_data(bot: str, days: int = 90) -> dict:
                     "maxdd": round(mdd * 100, 2), "avg": round(realized / len(rows), 2) if rows else 0.0,
                     "best": round(max(daily.values()), 2) if daily else 0.0,
                     "worst": round(min(daily.values()), 2) if daily else 0.0,
-                    "equity": round(eq, 2), "initial": 500.0, "open_pnl": open_pnl},
+                    "equity": round(eq, 2), "initial": initial, "open_pnl": open_pnl},
         "daily": series,
         "trades": [{**x, "pnl": round(float(x.get("pnl") or 0), 2)} for x in rows[-20:]][::-1],
     }

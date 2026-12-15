@@ -112,6 +112,18 @@ Trading) o en el portal antiguo <https://testnet.binancefuture.com>. La cuenta
 debe estar en **modo hedge** (`dualSidePosition=true`); el adaptador se niega a
 operar si no lo está, porque cambiarlo afecta a toda la cuenta.
 
+
+## BOT55AI en lugar de BOT55
+
+El panel resuelve la tarjeta BOT55 contra la carpeta **`Bot55AI`** (junto al
+DESK/repo) y solo cae al BOT55 antiguo si no la encuentra. Bot55AI debe tener
+`bot55ai.py` y `config.json`; el DESK lee `state/status.json`,
+`state/trades.jsonl` y `state/HALT`, lo arranca con
+`python bot55ai.py --config config.json` y lo para con el PID de
+`state/bot.pid`. Los botones HALT/Reanudar bloquean o permiten nuevas entradas
+y Flatten cierra el símbolo configurado. En el gráfico los marcadores salen
+como `55AI L/S`.
+
 ## Lo que este repo no incluye
 
 - Claves, `.env`, historial de operaciones y estado local (`state/`): ignorados.
