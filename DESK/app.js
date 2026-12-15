@@ -1324,8 +1324,10 @@ function renderOverview(o) {
   $('b55eq').textContent = '$' + fmt(lim.equity_virtual || 500, 2);
   $('b55risk').textContent = ((lim.risk_pct || 0.004) * 100).toFixed(2) + '% · $' +
     fmt((lim.equity_virtual || 500) * (lim.risk_pct || 0.004), 2);
-  const p55 = (o.account?.positions || []).filter(p => (b55.symbols || []).map(s => s + 'USDT').includes(p.symbol));
-  $('b55pos').textContent = p55.length;
+  const p55 = (b55.limits && b55.limits.ai)
+    ? (b55.position ? 1 : 0)
+    : (o.account?.positions || []).filter(p => (b55.symbols || []).map(s => s + 'USDT').includes(p.symbol)).length;
+  $('b55pos').textContent = p55;
   $('b55scan').textContent = (b55.iso || '').slice(11,19) || '—';
   const s55 = (b55.signals || [])[0];
   $('b55sig').textContent = s55 ? `última: ${s55.symbol} ${s55.side===1?'LONG':s55.side===-1?'SHORT':'—'} · ${s55.reason||''}` : 'sin señal operativa reciente';
@@ -1578,7 +1580,7 @@ async function loadPnl() {
       ['Operaciones', s.n || 0, 'var(--txt)', `${s.wins || 0} ganadas`],
       ['Acierto', (s.n ? (s.winrate || 0).toFixed(1)+'%' : '—'), 'var(--txt)', 'cerradas'],
       ['Profit factor', (s.n ? (s.pf >= 99 ? '∞' : (s.pf || 0).toFixed(2)) : '—'), 'var(--txt)', 'bruto'],
-      ['Max drawdown', (s.maxdd || 0).toFixed(1)+'%', 'var(--amber)', 'sobre 500']
+      ['Max drawdown', (s.maxdd || 0).toFixed(1)+'%', 'var(--amber)', 'sobre ' + fmt(s.initial || 500, 0)]
     ];
     if (s.open_pnl !== null && s.open_pnl !== undefined) {
       stats.splice(1, 0, ['PnL abierto', (s.open_pnl >= 0 ? '+' : '') + '$' + fmt(s.open_pnl || 0, 2),
@@ -1586,13 +1588,24 @@ async function loadPnl() {
     }
     $('pnlSummary').innerHTML = stats.map(([l,v,c,sub]) => `<div class="pstat"><div class="l">${l}</div><div class="v" style="color:${c}">${v}</div><div class="s">${sub}</div></div>`).join('');
     const tbody = $('pnlTrades').querySelector('tbody');
-    tbody.innerHTML = PNL.trades && PNL.trades.length ? PNL.trades.map(t => {
+    const openRow = PNL.open ? (() => {
+      const t = PNL.open;
+      const side = t.side === 1 ? 'LONG' : 'SHORT';
+      const col = t.pnl >= 0 ? 'var(--green)' : 'var(--red)';
+      return `<tr style="background:rgba(61,220,151,.06)"><td>${new Date(t.ts).toLocaleString([], {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})}</td>` +
+        `<td>${base(t.symbol || '')}</td><td style="color:${t.side===1?'var(--green)':'var(--red)'}">${side}</td>` +
+        `<td>${fmt(t.entry, 1)}</td><td>en curso</td><td style="color:${col}">${money(t.pnl)}</td>` +
+        `<td style="color:var(--amber)">ABIERTA · SL ${fmt(t.sl,1)} · TP ${fmt(t.tp,1)}</td></tr>`;
+    })() : '';
+    const closedRows = PNL.trades && PNL.trades.length ? PNL.trades.map(t => {
       const side = t.side === 1 ? 'LONG' : 'SHORT';
       const col = t.pnl >= 0 ? 'var(--green)' : 'var(--red)';
       return `<tr><td>${new Date(t.ts).toLocaleString([], {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})}</td>` +
         `<td>${base(t.symbol || '')}</td><td style="color:${t.side===1?'var(--green)':'var(--red)'}">${side}</td>` +
         `<td>${fmt(t.entry, 1)}</td><td>${fmt(t.exit, 1)}</td><td style="color:${col}">${money(t.pnl)}</td><td>${esc(t.reason || '')}</td></tr>`;
-    }).join('') : '<tr><td colspan="7" style="color:#5f6b77">sin operaciones cerradas en el periodo</td></tr>';
+    }).join('') : '';
+    tbody.innerHTML = openRow + closedRows ||
+      '<tr><td colspan="7" style="color:#5f6b77">sin operaciones cerradas en el periodo</td></tr>';
     drawPnl();
   } catch (e) {
     $('pnlSummary').innerHTML = `<div class="pstat"><div class="l">error</div><div class="v" style="color:var(--red)">—</div><div class="s">${esc(e.message)}</div></div>`;

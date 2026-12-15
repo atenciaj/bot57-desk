@@ -360,6 +360,7 @@ def bot55() -> dict:
             "win_rate": st.get("win_rate"), "regime": st.get("regime"),
             "state": st.get("state"), "epsilon": st.get("epsilon"),
             "q_nonzero": st.get("q_nonzero"),
+            "position": st.get("position"), "open_pnl": st.get("open_pnl"),
         }
     try:
         hb = json.loads((BOT55 / "state" / "heartbeat.json").read_text())
@@ -1507,6 +1508,7 @@ def pnl_data(bot: str, days: int = 90) -> dict:
     cutoff = int((time.time() - days * 86400) * 1000)
     rows = []
     open_pnl = None
+    open_pos = None
     initial = 500.0
     try:
         if bot == "bot55":
@@ -1533,6 +1535,20 @@ def pnl_data(bot: str, days: int = 90) -> dict:
                     rows = []
                 st55 = _load(BOT55 / "state" / "status.json", {}) or {}
                 open_pnl = float(st55.get("open_pnl") or 0)
+                pos55 = st55.get("position")
+                if pos55:
+                    open_pos = {
+                        "ts": int(pos55.get("entry_ts") or st55.get("ts") or 0),
+                        "symbol": st55.get("symbol") or "BTCUSDT",
+                        "side": 1 if str(pos55.get("side")).upper() == "LONG" else -1,
+                        "entry": float(pos55.get("entry") or 0),
+                        "exit": None,
+                        "sl": float(pos55.get("sl") or 0),
+                        "tp": float(pos55.get("tp") or 0),
+                        "qty": float(pos55.get("qty") or 0),
+                        "pnl": open_pnl, "reason": "ABIERTA",
+                        "regime": pos55.get("regime"),
+                    }
             else:
                 con = sqlite3.connect(f"file:{BOT55 / 'state' / 'ledger.db'}?mode=ro", uri=True, timeout=2)
                 con.row_factory = sqlite3.Row
@@ -1595,6 +1611,7 @@ def pnl_data(bot: str, days: int = 90) -> dict:
                     "worst": round(min(daily.values()), 2) if daily else 0.0,
                     "equity": round(eq, 2), "initial": initial, "open_pnl": open_pnl},
         "daily": series,
+        "open": open_pos,
         "trades": [{**x, "pnl": round(float(x.get("pnl") or 0), 2)} for x in rows[-20:]][::-1],
     }
 
