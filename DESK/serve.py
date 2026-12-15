@@ -627,12 +627,26 @@ def liquidity(symbol: str, interval: str = "5m") -> dict:
                         "tiers": z.get("tiers", 1), "tier_ids": z.get("tier_ids", []),
                     })
         zones.sort(key=lambda z: abs((z["from"] + z["to"]) / 2 - price_v))
+        # imán de liquidez 100x (banda ±3%): combustible arriba vs abajo
+        band = 0.03
+        grid = m["grid"]
+        up = m["short"][100]
+        dn = m["long"][100]
+        p0 = m["price"]
+        mu = [i for i, p in enumerate(grid) if p0 < p <= p0 * (1 + band)]
+        md = [i for i, p in enumerate(grid) if p0 * (1 - band) <= p < p0]
+        fu = sum(up[i] for i in mu)
+        fd = sum(dn[i] for i in md)
+        pu = [(grid[i] / p0 - 1) * 100 for i in mu if up[i] >= 50.0]
+        squeeze = {"fuel_up": round(fu, 1), "fuel_dn": round(fd, 1),
+                   "ratio": round(fu / max(fd, 1.0), 2),
+                   "peak_up_pct": round(min(pu), 2) if pu else None}
         return {
             "ok": True, "symbol": symbol, "interval": interval,
             "price": price_v, "grid": m["grid"], "long": m["long"],
             "short": m["short"], "all": m["all"], "bucket_pct": 0.1,
             "mmr": m["mmr"], "zones": zones[:14], "ts": int(time.time() * 1000),
-            "basis_pct": round((s - 1.0) * 100, 4),
+            "basis_pct": round((s - 1.0) * 100, 4), "squeeze": squeeze,
             "quality": {"oi_points": len(oi), "source": "binance-oi-5m"},
         }
     except Exception as exc:  # noqa: BLE001

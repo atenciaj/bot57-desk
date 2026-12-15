@@ -1200,6 +1200,20 @@ async function loadLiquidity() {
     poolLines.forEach(l => { try { candleSeries.removePriceLine(l); } catch (e) {} });
     poolLines = [];
     LIQ = d;
+    const sq = d.squeeze || {};
+    const sqc = $('sqChip');
+    if (sqc) {
+      if (sq.ratio == null) {
+        sqc.textContent = 'IMÁN —';
+        sqc.className = 'hftchip';
+      } else {
+        sqc.textContent = `IMÁN ${Number(sq.ratio).toFixed(1)}×`;
+        sqc.title = `Imán de liquidez 100x (±3%): combustible arriba ${Math.round(sq.fuel_up || 0)} · abajo ${Math.round(sq.fuel_dn || 0)}` +
+                    (sq.peak_up_pct != null ? ` · primer pico arriba +${sq.peak_up_pct}%` : '') +
+                    `\nratio ${sq.ratio} · ` + (sq.ratio >= 1 ? 'pared de cortos arriba (riesgo para SHORT)' : 'pared de largos abajo (riesgo para LONG)');
+        sqc.className = 'hftchip' + (sq.ratio >= 2 ? ' sqhot' : '');
+      }
+    }
     const zs = (d.zones || []).filter(z => liqTier === 'all' || String(z.tier) === liqTier);
     const age = d.ts ? Math.max(0, Math.round((Date.now() - d.ts) / 1000)) : null;
     $('liqmeta').textContent = `${d.symbol} · OI 5m · ${d.grid?.length || 0} cubos · ${d.zones?.length || 0} zonas · modelo propio` +
