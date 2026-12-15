@@ -225,6 +225,37 @@ def bot55_signals(limit: int = 10, symbol: str | None = None) -> list[dict]:
     """Operaciones cerradas de BOT55/BOT55AI como señales para el DESK."""
     if _bot55_is_ai():
         rows: list[dict] = []
+        # 1º señales de entrada (signals.jsonl); si no hay, operaciones cerradas.
+        sig_path = BOT55 / "state" / "signals.jsonl"
+        if sig_path.exists():
+            try:
+                lines = sig_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except Exception:
+                lines = []
+            for ln in lines[-max(limit, 200):]:
+                try:
+                    t = json.loads(ln)
+                except Exception:
+                    continue
+                sym = str(t.get("symbol") or "BTCUSDT").upper()
+                if symbol and sym != symbol.upper():
+                    continue
+                side = t.get("side")
+                side = int(side) if isinstance(side, (int, float)) else (
+                    1 if str(t.get("side_name") or side).upper() == "LONG" else -1)
+                reason = str(t.get("reason") or "entry")
+                reg = str(t.get("regime") or "")
+                rows.append({
+                    "ts": int(t.get("ts") or 0), "symbol": sym, "side": side,
+                    "entry": float(t.get("entry") or 0),
+                    "stop": float(t.get("sl") or t.get("stop") or 0),
+                    "tp": float(t.get("tp") or 0), "gate": "ok",
+                    "reason": (reason + (" · " + reg if reg else "")).strip(),
+                })
+            rows.sort(key=lambda r: -r["ts"])
+            if rows:
+                return rows[:limit]
+        rows = []
         try:
             lines = (BOT55 / "state" / "trades.jsonl").read_text(
                 encoding="utf-8", errors="ignore").splitlines()
@@ -312,7 +343,11 @@ def bot55() -> dict:
             pid = int((BOT55 / "state" / "bot.pid").read_text().strip())
         except Exception:
             pass
-        alive = bool(pid and proc_alive(pid, "python")) and age < 180
+        try:
+            poll_s = float((_load(BOT55 / "config.json", {}) or {}).get("poll_seconds") or 30)
+        except Exception:
+            poll_s = 30.0
+        alive = bool(pid and proc_alive(pid, "python")) and age < max(180.0, 3 * poll_s + 90)
         halted = bool(st.get("paused")) or (BOT55 / "state" / "HALT").exists()
         iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts_ms / 1000)) if ts_ms else ""
         return {
@@ -1136,6 +1171,23 @@ def filters(symbol: str) -> tuple[float, int]:
 
 
 def flatten_bot55() -> str:
+    if _bot55_is_ai():
+        pid = 0
+        try:
+            pid = int((BOT55 / "state" / "bot.pid").read_text().strip())
+        except Exception:
+            pass
+        if pid and proc_alive(pid, "python"):
+            (BOT55 / "state").mkdir(parents=True, exist_ok=True)
+            (BOT55 / "state" / "FLATTEN").write_text("FLATTEN desde BOT DESK\n", encoding="utf-8")
+            return "BOT55AI: cierre encolado (se ejecuta en el próximo tick del bot)"
+        res = subprocess.run(
+            [sys.executable, str(BOT55 / "bot55ai.py"), "--config",
+             str(BOT55 / "config.json"), "--flatten"],
+            cwd=str(BOT55), capture_output=True, text=True, timeout=60,
+            encoding="utf-8", errors="replace",
+        )
+        return "BOT55AI: " + ((res.stdout or res.stderr or "sin salida").strip()[:300])
     cfg = bot55_config()
     allowed = {x + "USDT" for x in cfg.get("symbols", [])}
     rows = signed("/fapi/v2/positionRisk") or []
